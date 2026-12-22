@@ -1,17 +1,16 @@
 import { ipcRenderer } from 'electron';
 import {
   BROWSER_PANEL_CHANNELS,
-  ERROR_CODES,
   FLOW_INTERACTION_EVENTS,
-  IPC_CHANNELS,
+  MAP_TOOL_CHANNELS,
+  formatClock,
   handlerLabel,
   handlerProfileTags,
   normalizeSearchText,
   reasonPhrase,
   requestStatusView,
+  stripQuery,
   type CapturedBody,
-  type FileContent,
-  type FileSaveResult,
   type FlowEdge,
   type FlowElementKind,
   type FlowInteractionEvent,
@@ -26,8 +25,18 @@ import {
   type FlowRequestState,
   type FlowSnapshot,
   type IpcResult,
+  type MapToolCommand,
+  type MapToolState,
   type RequestStatusView,
 } from '@bdt/protocol';
+import { codeLink } from './code-link';
+import {
+  codeNeedsLoad,
+  dirtyCodePaths as listDirtyCodePaths,
+  editCodeBuffer,
+  type CodeBuffer,
+} from './code-buffer';
+import { createCodeEditor, syncCodeEditorView, type CodeEditorView } from './code-editor';
 import {
   FLOW_MARGIN,
   FLOW_NODE_COMPACT_HEIGHT,
@@ -98,6 +107,14 @@ const TYPE_LETTER_SPACING = 0.8;
 const AXIS_FONT = '600 9px system-ui, "Segoe UI", sans-serif';
 const AXIS_LETTER_SPACING = 0.9;
 const FLASH_MS = 2600;
+let applyingMapToolState = false;
+let mapToolState: MapToolState | null = null;
+let appliedFocusNodeId: string | null = null;
+
+function sendMapToolCommand(command: MapToolCommand): void {
+  if (applyingMapToolState) return;
+  void ipcRenderer.invoke(MAP_TOOL_CHANNELS.command, command);
+}
 
 type TrafficMode = 'all' | 'interacted';
 type FocusDirection = 'forward' | 'both';
@@ -205,7 +222,6 @@ interface GraphModel {
   outgoing: Map<string, string[]>;
   incoming: Map<string, string[]>;
   neighbors: Map<string, Set<string>>;
-  traceElements: FlowNode[];
   runtimeReachable: Set<string>;
   middleware: MiddlewareBand | null;
   baseHeight: number;
@@ -278,18 +294,8 @@ interface NodeView {
   cardKey: string;
 }
 
-interface CodeBuffer {
-  path: string;
-  text: string;
-  baseText: string;
-  baseMtimeMs: number;
-  dirty: boolean;
-  loading: boolean;
-  error: string | null;
-  conflict: boolean;
-}
-
 interface CodeFocus {
+  cardId: string;
   path: string;
   start: number;
   end: number;
@@ -345,6 +351,7 @@ const expandedNodes = new Set<string>();
 const expandedHeights = new Map<string, number>();
 const sectionExpanded = new Set<string>();
 const codeBuffers = new Map<string, CodeBuffer>();
+const codeEditorViews = new WeakMap<HTMLElement, CodeEditorView>();
 const codeReveal = new Map<string, number>();
 let ctrlPending = false;
 let cardHeightPass = false;
@@ -358,8 +365,6 @@ let focusDirection: FocusDirection = 'both';
 let searchOpen = false;
 let searchResults: FlowNode[] = [];
 let searchShown = 0;
-let traceNodes: FlowNode[] = [];
-let traceShown = 0;
 let view = { x: 40, y: 40, k: 1 };
 let viewReady = false;
 let pan: PanState | null = null;
@@ -387,7 +392,6 @@ const GRID_CELL = 512;
 let planGrid = new Map<string, EdgePlan[]>();
 let nodeGrid = new Map<string, FlowPlacedNode[]>();
 let resizeObserver: ResizeObserver | null = null;
-let traceButtons = new Map<string, HTMLButtonElement>();
 let shiftHeld = false;
 let tipFrozen = false;
 let tipSignature = '';
@@ -396,6 +400,7 @@ let hoverProvider: (() => InfoCardModel | null) | null = null;
 let tipPointerX = 0;
 let tipPointerY = 0;
 let menuNodeId: string | null = null;
+let mapPopover: 'filters' | 'help' | null = null;
 
 function element<T extends HTMLElement = HTMLElement>(id: string): T {
   const found = document.getElementById(id);
@@ -479,54 +484,6 @@ function truncateToWidth(value: string, maxWidth: number, font: string, letterSp
     }
   }
   return low <= 0 ? '…' : `${clean.slice(0, low)}…`;
-}
-
-function clock(at: number): string {
-  const date = new Date(at);
-  const pad = (value: number): string => String(value).padStart(2, '0');
-  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
-}
-
-function revealLocation(
-  file: string | null | undefined,
-  line: number | null | undefined,
-  endLine: number | null | undefined,
-): void {
-  if (file === null || file === undefined || line === null || line === undefined || line <= 0) {
-    return;
-  }
-  ipcRenderer.send(BROWSER_PANEL_CHANNELS.revealLocation, {
-    path: file,
-    line,
-    endLine: endLine ?? null,
-  });
-}
-
-function codeLink(
-  label: string,
-  file: string | null | undefined,
-  line: number | null | undefined,
-  endLine: number | null | undefined,
-): HTMLElement {
-  const plain = document.createElement('span');
-  plain.textContent = label;
-  if (file === null || file === undefined || line === null || line === undefined || line <= 0) {
-    return plain;
-  }
-  const button = document.createElement('button');
-  button.type = 'button';
-  button.className = 'code-link';
-  button.textContent = label;
-  button.title = 'Abrir en el editor y marcar la función';
-  button.addEventListener('click', (event) => {
-    event.preventDefault();
-    event.stopPropagation();
-    revealLocation(file, line, endLine);
-  });
-  button.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter' || event.key === ' ') event.stopPropagation();
-  });
-  return button;
 }
 
 function evidenceClass(evidence: readonly string[]): string {
@@ -776,7 +733,7 @@ interface InfoCardModel {
 }
 
 interface InfoCardOptions {
-  variant: 'tip' | 'rail' | 'middleware' | 'detail' | 'node';
+  variant: 'tip' | 'middleware' | 'node';
   rows: 'all' | 'body';
   className?: string;
   collapsed?: boolean;
@@ -798,8 +755,8 @@ interface InfoCardInput {
   expansion?: InfoCardExpansion | null;
 }
 
-// Única puerta de entrada a una tarjeta: todas las superficies (tooltip, raíl,
-// middleware, detalle, celdas, etapas y corredores) comparten estas propiedades.
+// Única puerta de entrada a una tarjeta: tooltip, middleware, nodos, celdas,
+// etapas y corredores comparten estas propiedades.
 function infoCard(input: InfoCardInput): InfoCardModel {
   return {
     id: input.id,
@@ -858,7 +815,7 @@ function jsonBodySection(movement: FlowJsonMovement, text: string): InfoSection 
   const key = `json:${movement.id}`;
   return {
     id: key,
-    label: `Cuerpo JSON · ${JSON_KIND_LABEL[movement.kind]} · ${clock(movement.at)}`,
+    label: `Cuerpo JSON · ${JSON_KIND_LABEL[movement.kind]} · ${formatClock(movement.at, 'seconds')}`,
     text,
     expanded: sectionExpanded.has(key),
     onToggle: () => {
@@ -870,7 +827,7 @@ function jsonBodySection(movement: FlowJsonMovement, text: string): InfoSection 
 function cardForJsonMovement(movement: FlowJsonMovement): InfoCardModel {
   const formatted = movement.body === null ? null : formatJsonBody(movement);
   const rows: InfoRow[] = [];
-  pushInfoRow(rows, 'Hora', clock(movement.at));
+  pushInfoRow(rows, 'Hora', formatClock(movement.at, 'seconds'));
   pushInfoRow(rows, 'Dirección', JSON_DIRECTION_LABEL[movement.direction]);
   if (movement.method !== null || movement.path !== null) {
     pushInfoRow(rows, 'Camino', [movement.method ?? '', movement.path ?? ''].join(' ').trim());
@@ -897,7 +854,7 @@ function cardForJsonMovement(movement: FlowJsonMovement): InfoCardModel {
       movement.method !== null && movement.path !== null
         ? `${movement.method} ${movement.path}`
         : (movement.file ?? 'Movimiento JSON'),
-    subtitle: `${JSON_DIRECTION_LABEL[movement.direction]} · ${clock(movement.at)}${
+    subtitle: `${JSON_DIRECTION_LABEL[movement.direction]} · ${formatClock(movement.at, 'seconds')}${
       movement.count > 1 ? ` · ${String(movement.count)} apariciones` : ''
     }`,
     status: movement.status === null ? '' : String(movement.status),
@@ -937,11 +894,7 @@ function cardForJsonMovement(movement: FlowJsonMovement): InfoCardModel {
 }
 
 function dirtyCodePaths(): string[] {
-  return [...codeBuffers.values()].filter((buffer) => buffer.dirty).map((buffer) => buffer.path);
-}
-
-function pushCodeDirty(): void {
-  ipcRenderer.send(BROWSER_PANEL_CHANNELS.mapDirty, { paths: dirtyCodePaths() });
+  return listDirtyCodePaths(codeBuffers.values());
 }
 
 function captureCodeFocus(): CodeFocus | null {
@@ -950,15 +903,27 @@ function captureCodeFocus(): CodeFocus | null {
     return null;
   }
   const path = active.dataset.codePath;
-  if (path === undefined) return null;
-  return { path, start: active.selectionStart, end: active.selectionEnd, top: active.scrollTop };
+  const cardId = active.closest('.info-card')?.getAttribute('data-card-id');
+  if (path === undefined || cardId === null || cardId === undefined) return null;
+  return {
+    cardId,
+    path,
+    start: active.selectionStart,
+    end: active.selectionEnd,
+    top: active.scrollTop,
+  };
 }
 
 function restoreCodeFocus(focus: CodeFocus | null): void {
   if (focus === null) return;
   for (const editor of Array.from(document.querySelectorAll('textarea.info-editor'))) {
-    if (!(editor instanceof HTMLTextAreaElement) || editor.dataset.codePath !== focus.path)
+    if (
+      !(editor instanceof HTMLTextAreaElement) ||
+      editor.dataset.codePath !== focus.path ||
+      editor.closest('.info-card')?.getAttribute('data-card-id') !== focus.cardId
+    ) {
       continue;
+    }
     editor.focus();
     editor.setSelectionRange(focus.start, focus.end);
     editor.scrollTop = focus.top;
@@ -971,107 +936,42 @@ function restoreCodeFocus(focus: CodeFocus | null): void {
 function refreshCodeSurfaces(): void {
   const focus = captureCodeFocus();
   refreshNodeCards();
-  if (selectedId !== null && model !== null) {
-    const node = model.nodesById.get(selectedId);
-    if (node !== undefined) renderDetail(node);
-  }
   refreshFrozenTip();
   renderStatus();
   restoreCodeFocus(focus);
 }
 
+async function runCodeCommand(command: MapToolCommand): Promise<IpcResult<void>> {
+  return (await ipcRenderer.invoke(MAP_TOOL_CHANNELS.command, command)) as IpcResult<void>;
+}
+
 async function loadCodeBuffer(path: string, revealLine: number | null): Promise<void> {
   const existing = codeBuffers.get(path);
-  if (existing !== undefined && (existing.loading || existing.error === null)) return;
-  const buffer: CodeBuffer = existing ?? {
-    path,
-    text: '',
-    baseText: '',
-    baseMtimeMs: 0,
-    dirty: false,
-    loading: true,
-    error: null,
-    conflict: false,
-  };
-  buffer.loading = true;
-  buffer.error = null;
-  codeBuffers.set(path, buffer);
-  refreshCodeSurfaces();
-  const result = (await ipcRenderer.invoke(IPC_CHANNELS.readFile, {
-    path,
-  })) as IpcResult<FileContent>;
-  buffer.loading = false;
-  if (!result.ok) {
-    buffer.error = result.error.message;
-    refreshCodeSurfaces();
-    return;
-  }
-  buffer.text = result.value.content;
-  buffer.baseText = result.value.content;
-  buffer.baseMtimeMs = result.value.mtimeMs;
-  buffer.dirty = false;
-  buffer.conflict = false;
-  if (revealLine !== null && revealLine > 0) codeReveal.set(path, revealLine);
+  if (!codeNeedsLoad(existing)) return;
+  if (revealLine !== null) codeReveal.set(path, revealLine);
+  await runCodeCommand({ type: 'load-code', path, revealLine });
   refreshCodeSurfaces();
 }
 
 async function saveCodeBuffer(path: string, force = false): Promise<boolean> {
-  const buffer = codeBuffers.get(path);
-  if (buffer === undefined || buffer.loading) return false;
-  if (buffer.conflict && !force) return false;
-  if (!buffer.dirty && !force) return true;
-  const result = (await ipcRenderer.invoke(IPC_CHANNELS.saveFile, {
-    path,
-    content: buffer.text,
-    baseMtimeMs: buffer.baseMtimeMs,
-  })) as IpcResult<FileSaveResult>;
-  if (!result.ok) {
-    buffer.conflict = result.error.code === ERROR_CODES.FILE_CONFLICT;
-    buffer.error = buffer.conflict
-      ? 'El archivo cambió en disco. Recarga o guarda encima.'
-      : result.error.message;
-    refreshCodeSurfaces();
-    return false;
-  }
-  buffer.baseMtimeMs = result.value.mtimeMs;
-  buffer.baseText = buffer.text;
-  buffer.dirty = false;
-  buffer.conflict = false;
-  buffer.error = null;
-  pushCodeDirty();
+  const result = await runCodeCommand({ type: force ? 'overwrite-code' : 'save-code', path });
   refreshCodeSurfaces();
-  return true;
+  return result.ok;
 }
 
 async function overwriteCodeBuffer(path: string): Promise<boolean> {
-  const buffer = codeBuffers.get(path);
-  if (buffer === undefined) return false;
-  const result = (await ipcRenderer.invoke(IPC_CHANNELS.readFile, {
-    path,
-  })) as IpcResult<FileContent>;
-  if (!result.ok) {
-    buffer.error = result.error.message;
-    refreshCodeSurfaces();
-    return false;
-  }
-  buffer.baseMtimeMs = result.value.mtimeMs;
-  buffer.conflict = false;
-  buffer.error = null;
   return saveCodeBuffer(path, true);
 }
 
 async function reloadCodeBuffer(path: string): Promise<void> {
-  codeBuffers.delete(path);
-  pushCodeDirty();
-  await loadCodeBuffer(path, null);
+  await runCodeCommand({ type: 'reload-code', path });
+  refreshCodeSurfaces();
 }
 
 async function saveAllCodeBuffers(): Promise<boolean> {
-  for (const path of dirtyCodePaths()) {
-    const saved = await saveCodeBuffer(path);
-    if (!saved) return false;
-  }
-  return true;
+  const result = await runCodeCommand({ type: 'save-all-code' });
+  refreshCodeSurfaces();
+  return result.ok;
 }
 
 function saveCodeFromKeyboard(): void {
@@ -1105,13 +1005,12 @@ function codeSectionFor(node: FlowNode): InfoSection | null {
     error: buffer?.error ?? null,
     conflict: buffer?.conflict ?? false,
     onInput: (value) => {
-      if (buffer === null) return;
-      const before = buffer.dirty;
-      buffer.text = value;
-      buffer.dirty = value !== buffer.baseText;
-      editable.dirty = buffer.dirty;
-      if (before === buffer.dirty) return;
-      pushCodeDirty();
+      const current = codeBuffers.get(path);
+      if (current === undefined) return;
+      const dirtyChanged = editCodeBuffer(current, value);
+      editable.dirty = current.dirty;
+      sendMapToolCommand({ type: 'input-code', path, value });
+      if (!dirtyChanged) return;
       renderStatus();
     },
     onSave: () => {
@@ -1144,83 +1043,91 @@ function codeSectionFor(node: FlowNode): InfoSection | null {
   };
 }
 
-function cardForNode(node: FlowNode): InfoCardModel {
-  const rows: InfoRow[] = [];
-  const table = tableDataOf(node);
+function pushNodeAssetRows(rows: InfoRow[], node: FlowNode): void {
   if (node.type === 'structure' || node.type === 'asset' || node.type === 'element') {
     pushInfoRow(rows, 'Selector', node.selector ?? null);
   }
   if (node.type === 'asset') pushInfoRow(rows, 'Archivo', node.href ?? null);
-  if (node.type === 'element') {
-    pushInfoRow(rows, 'Destino del enlace', node.href ?? null);
-    if (node.formAction !== null && node.formAction !== undefined) {
-      pushInfoRow(rows, 'Formulario', `${node.formMethod ?? 'GET'} ${node.formAction}`);
-    } else if (node.formKey !== null && node.formKey !== undefined) {
-      pushInfoRow(rows, 'Formulario', 'sin action declarada');
-    }
-    if (node.disabled === true) pushInfoRow(rows, 'Estado del control', 'deshabilitado');
-    if (node.visible === false) pushInfoRow(rows, 'Estado del control', 'oculto en el DOM');
-    const handlers = (node.handlers ?? []).map((hint) => {
-      const tags = handlerProfileTags(hint.profile ?? null);
-      const suffix = tags.length === 0 ? '' : ` · ${tags.join(' · ')}`;
-      return `${eventLabel(hint.event)} → ${handlerLabel(hint.name, hint.profile ?? null)}${suffix}`;
-    });
-    pushInfoRow(rows, 'Manejadores', handlers.join('\n'));
-    pushInfoRow(rows, 'Eventos', eventSummary(node));
-    const routes = reachableNodeList(node.id).filter((item) => item.type === 'route');
-    pushInfoRow(
-      rows,
-      'Rutas alcanzables',
-      routes
-        .map((route) => [route.method ?? '', route.path ?? route.title].join(' ').trim())
-        .join('\n'),
-    );
-    pushInfoRow(rows, 'Peticiones alcanzables', reachableRequests(node).join('\n'));
+}
+
+function pushNodeElementRows(rows: InfoRow[], node: FlowNode): void {
+  if (node.type !== 'element') return;
+  pushInfoRow(rows, 'Destino del enlace', node.href ?? null);
+  if (node.formAction !== null && node.formAction !== undefined) {
+    pushInfoRow(rows, 'Formulario', `${node.formMethod ?? 'GET'} ${node.formAction}`);
+  } else if (node.formKey !== null && node.formKey !== undefined) {
+    pushInfoRow(rows, 'Formulario', 'sin action declarada');
   }
-  if (table !== null) {
-    pushInfoRow(rows, 'Columnas', String(table.columns.length));
-    pushInfoRow(rows, 'Consultas', String(table.queries.length));
-    pushInfoRow(
-      rows,
-      'Operaciones',
-      [table.read ? 'lecturas' : '', table.write ? 'escrituras' : '']
-        .filter((part) => part !== '')
-        .join(' y '),
-    );
-    pushInfoRow(
-      rows,
-      'Filas observadas',
-      table.grid.rows.length > 0
-        ? `${String(table.grid.rows.length)} · clic en una celda para seguir su recorrido`
-        : null,
-    );
-    pushInfoRow(
-      rows,
-      'Lista de columnas',
-      table.columns.length === 0
-        ? null
-        : table.columns
-            .map((column) => {
-              const tags = usageTags(column).map(usageText).join(' · ');
-              return `${column.name}${tags === '' ? '' : ` · ${tags}`}${
-                column.runtime ? ' · RUNTIME' : ''
-              }`;
-            })
-            .join('\n'),
-    );
-    pushInfoRow(
-      rows,
-      'SQL asociado',
-      table.queries.length === 0 ? null : table.queries.map(tableQueryLine).join('\n'),
-    );
-    pushInfoRow(rows, 'Notas', table.notes.length === 0 ? null : table.notes.join('\n'));
-  }
+  if (node.disabled === true) pushInfoRow(rows, 'Estado del control', 'deshabilitado');
+  if (node.visible === false) pushInfoRow(rows, 'Estado del control', 'oculto en el DOM');
+  const handlers = (node.handlers ?? []).map((hint) => {
+    const tags = handlerProfileTags(hint.profile ?? null);
+    const suffix = tags.length === 0 ? '' : ` · ${tags.join(' · ')}`;
+    return `${eventLabel(hint.event)} → ${handlerLabel(hint.name, hint.profile ?? null)}${suffix}`;
+  });
+  pushInfoRow(rows, 'Manejadores', handlers.join('\n'));
+  pushInfoRow(rows, 'Eventos', eventSummary(node));
+  const routes = reachableNodeList(node.id).filter((item) => item.type === 'route');
+  pushInfoRow(
+    rows,
+    'Rutas alcanzables',
+    routes
+      .map((route) => [route.method ?? '', route.path ?? route.title].join(' ').trim())
+      .join('\n'),
+  );
+  pushInfoRow(rows, 'Peticiones alcanzables', reachableRequests(node).join('\n'));
+}
+
+function pushNodeTableRows(rows: InfoRow[], table: ReturnType<typeof tableDataOf>): void {
+  if (table === null) return;
+  pushInfoRow(rows, 'Columnas', String(table.columns.length));
+  pushInfoRow(rows, 'Consultas', String(table.queries.length));
+  pushInfoRow(
+    rows,
+    'Operaciones',
+    [table.read ? 'lecturas' : '', table.write ? 'escrituras' : '']
+      .filter((part) => part !== '')
+      .join(' y '),
+  );
+  pushInfoRow(
+    rows,
+    'Filas observadas',
+    table.grid.rows.length > 0
+      ? `${String(table.grid.rows.length)} · clic en una celda para seguir su recorrido`
+      : null,
+  );
+  pushInfoRow(
+    rows,
+    'Lista de columnas',
+    table.columns.length === 0
+      ? null
+      : table.columns
+          .map((column) => {
+            const tags = usageTags(column).map(usageText).join(' · ');
+            return `${column.name}${tags === '' ? '' : ` · ${tags}`}${
+              column.runtime ? ' · RUNTIME' : ''
+            }`;
+          })
+          .join('\n'),
+  );
+  pushInfoRow(
+    rows,
+    'SQL asociado',
+    table.queries.length === 0 ? null : table.queries.map(tableQueryLine).join('\n'),
+  );
+  pushInfoRow(rows, 'Notas', table.notes.length === 0 ? null : table.notes.join('\n'));
+}
+
+function pushNodeRequestRows(
+  rows: InfoRow[],
+  node: FlowNode,
+  status: ReturnType<typeof requestStatus>,
+): void {
   if (node.method !== null && node.path !== null) {
     pushInfoRow(rows, 'Camino', `${node.method} ${node.path}`);
   }
   pushInfoRow(rows, 'URL', node.url ?? null);
   pushInfoRow(rows, 'Petición', requestSummary(node));
-  const status = requestStatus(node);
   if (status !== null) {
     pushInfoRow(rows, 'Estado', status.label);
     pushInfoRow(rows, 'Ciclo', status.phase);
@@ -1232,6 +1139,9 @@ function cardForNode(node: FlowNode): InfoCardModel {
   }
   pushInfoRow(rows, 'Iniciador', node.initiatorFunction ?? null);
   pushInfoRow(rows, 'SQL', querySummary(node));
+}
+
+function pushNodeConnectionRows(rows: InfoRow[], node: FlowNode): void {
   pushInfoRow(rows, 'Conexiones', connectionSummary(node));
   const outgoing = connectionItems(node, 'out');
   if (outgoing.length > 0) pushInfoRow(rows, 'Sale hacia', outgoing.join('\n'));
@@ -1243,6 +1153,9 @@ function cardForNode(node: FlowNode): InfoCardModel {
   if ((node.tablesWritten ?? []).length > 0) {
     pushInfoRow(rows, 'Escribe', (node.tablesWritten ?? []).join('\n'));
   }
+}
+
+function pushNodeMetadataRows(rows: InfoRow[], node: FlowNode): void {
   pushInfoRow(rows, 'Motor', node.engine ?? null);
   pushInfoRow(rows, 'Base de datos', node.database ?? null);
   pushInfoRow(rows, 'Detalle', node.subtitle);
@@ -1264,14 +1177,16 @@ function cardForNode(node: FlowNode): InfoCardModel {
       rows,
       'Visto',
       node.firstSeen === node.lastSeen
-        ? clock(node.firstSeen)
-        : `${clock(node.firstSeen)} → ${clock(node.lastSeen)}`,
+        ? formatClock(node.firstSeen, 'seconds')
+        : `${formatClock(node.firstSeen, 'seconds')} → ${formatClock(node.lastSeen, 'seconds')}`,
     );
   }
   pushInfoRow(rows, 'Peso', nodeWeightText(node));
   pushInfoRow(rows, 'Evidencia', node.evidence.join(' · '));
   pushInfoRow(rows, 'Nota', node.note);
+}
 
+function nodeCardSections(node: FlowNode, table: ReturnType<typeof tableDataOf>): InfoSection[] {
   const sections: InfoSection[] = [];
   if (node.sql !== null && node.sql !== undefined && node.sql !== '') {
     const key = `sql:${node.id}`;
@@ -1310,19 +1225,34 @@ function cardForNode(node: FlowNode): InfoCardModel {
   }
   const code = codeSectionFor(node);
   if (code !== null) sections.push(code);
+  return sections;
+}
 
-  const location = locationText(node);
-  if (node.type === 'request') {
-    const pick = pickRequestDetail(node, null);
-    if (pick.detail === null) {
-      pushInfoRow(rows, 'Contenido', 'sin detalle capturado de esta petición');
-    } else {
-      if (pick.count > 1) {
-        pushInfoRow(rows, 'Peticiones capturadas', `${String(pick.count)} · mostrando la última`);
-      }
-      sections.push(...requestDetailSections(pick.detail, `node:${node.id}`));
-    }
+function appendNodeRequestDetail(rows: InfoRow[], sections: InfoSection[], node: FlowNode): void {
+  const pick = pickRequestDetail(node, null);
+  if (pick.detail === null) {
+    pushInfoRow(rows, 'Contenido', 'sin detalle capturado de esta petición');
+    return;
   }
+  if (pick.count > 1) {
+    pushInfoRow(rows, 'Peticiones capturadas', `${String(pick.count)} · mostrando la última`);
+  }
+  sections.push(...requestDetailSections(pick.detail, `node:${node.id}`));
+}
+
+function cardForNode(node: FlowNode): InfoCardModel {
+  const rows: InfoRow[] = [];
+  const table = tableDataOf(node);
+  const status = requestStatus(node);
+  pushNodeAssetRows(rows, node);
+  pushNodeElementRows(rows, node);
+  pushNodeTableRows(rows, table);
+  pushNodeRequestRows(rows, node, status);
+  pushNodeConnectionRows(rows, node);
+  pushNodeMetadataRows(rows, node);
+  const sections = nodeCardSections(node, table);
+  if (node.type === 'request') appendNodeRequestDetail(rows, sections, node);
+  const location = locationText(node);
   return infoCard({
     id: `node:${node.id}`,
     eyebrow: nodeTypeLabel(node),
@@ -1382,7 +1312,7 @@ function cardForCell(
       pushInfoRow(
         rows,
         'Ejecución',
-        `${result.driver} · ${clock(result.observedAt)} · ${String(result.rows.length)} ${
+        `${result.driver} · ${formatClock(result.observedAt, 'seconds')} · ${String(result.rows.length)} ${
           result.rows.length === 1 ? 'fila' : 'filas'
         }${result.truncated ? ' · truncada' : ''}`,
       );
@@ -1465,7 +1395,7 @@ function cardForPlan(plan: EdgePlan): InfoCardModel {
     const occurrences = Math.max(...edges.map((edge) => edge.occurrences), 1);
     if (occurrences > 1) pushInfoRow(rows, 'Apariciones', String(occurrences));
     const lastSeen = Math.max(...edges.map((edge) => edge.lastSeen), 0);
-    if (lastSeen > 0) pushInfoRow(rows, 'Visto', clock(lastSeen));
+    if (lastSeen > 0) pushInfoRow(rows, 'Visto', formatClock(lastSeen, 'seconds'));
     pushInfoRow(
       rows,
       'Nota',
@@ -1503,114 +1433,56 @@ function renderSectionBody(text: string): HTMLElement {
   return body;
 }
 
-interface CodeEditState {
-  loading: boolean;
-  dirty: boolean;
-  conflict: boolean;
-  error: string | null;
-}
-
-function syncCodeSaveBar(wrap: HTMLElement, state: CodeEditState): void {
-  const save = wrap.querySelector('.info-save-run');
-  const reload = wrap.querySelector('.info-save-reload');
-  const overwrite = wrap.querySelector('.info-save-over');
-  const dirty = wrap.querySelector('.info-dirty');
-  const status = wrap.querySelector('.info-edit-status');
-  if (save instanceof HTMLButtonElement) {
-    save.hidden = state.conflict;
-    save.disabled = state.loading || !state.dirty;
+// El texto enfocado se conserva aunque la tarjeta se reconcilie con evidencia nueva.
+function syncCodeEditors(): void {
+  for (const wrap of Array.from(document.querySelectorAll('.info-edit'))) {
+    if (!(wrap instanceof HTMLElement)) continue;
+    const view = codeEditorViews.get(wrap);
+    if (view === undefined) continue;
+    const path = view.editor.dataset.codePath;
+    const buffer = path === undefined ? undefined : codeBuffers.get(path);
+    syncCodeEditorView(
+      view,
+      {
+        loading: buffer === undefined || buffer.loading,
+        dirty: buffer?.dirty ?? false,
+        conflict: buffer?.conflict ?? false,
+        error: buffer?.error ?? null,
+      },
+      buffer?.text ?? '',
+      document.activeElement === view.editor,
+    );
   }
-  if (reload instanceof HTMLElement) reload.hidden = !state.conflict;
-  if (overwrite instanceof HTMLElement) overwrite.hidden = !state.conflict;
-  if (dirty instanceof HTMLElement) dirty.hidden = !state.dirty;
-  if (status instanceof HTMLElement) {
-    status.hidden = state.error === null;
-    status.textContent = state.error ?? '';
-  }
-}
-
-// La tarjeta con el cursor dentro no se reconstruye: se sincroniza en sitio para que llegar
-// el archivo, guardar o recibir evidencia nueva no interrumpa la escritura.
-function syncFocusedCodeEditor(): void {
-  const editor = document.activeElement;
-  if (!(editor instanceof HTMLTextAreaElement) || !editor.classList.contains('info-editor')) return;
-  const path = editor.dataset.codePath;
-  if (path === undefined) return;
-  const wrap = editor.closest('.info-edit');
-  if (!(wrap instanceof HTMLElement)) return;
-  const buffer = codeBuffers.get(path);
-  const loading = buffer === undefined || buffer.loading;
-  editor.readOnly = loading;
-  editor.placeholder = loading ? 'Cargando el archivo completo…' : '';
-  if (!loading && buffer !== undefined && editor.value !== buffer.text) {
-    editor.value = buffer.text;
-  }
-  syncCodeSaveBar(wrap, {
-    loading,
-    dirty: buffer?.dirty ?? false,
-    conflict: buffer?.conflict ?? false,
-    error: buffer?.error ?? null,
-  });
 }
 
 function renderSectionEditor(editable: InfoSectionEditor): HTMLElement {
-  const wrap = document.createElement('div');
-  wrap.className = 'info-edit';
-  const editor = document.createElement('textarea');
-  editor.className = 'info-editor';
-  editor.spellcheck = false;
-  editor.wrap = 'off';
-  editor.value = editable.value;
-  editor.dataset.codePath = editable.path;
-  editor.readOnly = editable.loading;
-  editor.placeholder = editable.loading ? 'Cargando el archivo completo…' : '';
-  editor.setAttribute('aria-label', `Código de ${editable.path}`);
-  const save = document.createElement('button');
-  save.type = 'button';
-  save.className = 'info-save info-save-run';
-  save.textContent = 'Guardar · Ctrl+S';
-  const reload = document.createElement('button');
-  reload.type = 'button';
-  reload.className = 'info-save info-save-reload';
-  reload.textContent = 'Recargar';
-  const overwrite = document.createElement('button');
-  overwrite.type = 'button';
-  overwrite.className = 'info-save info-save-over';
-  overwrite.textContent = 'Guardar encima';
-  const dirty = document.createElement('span');
-  dirty.className = 'info-dirty';
-  dirty.textContent = 'Sin guardar';
-  const status = document.createElement('span');
-  status.className = 'info-edit-status';
-  const sync = (): void => {
-    syncCodeSaveBar(wrap, editable);
-  };
-  save.addEventListener('click', (event) => {
-    event.stopPropagation();
-    editable.onSave();
+  const view = createCodeEditor({
+    path: editable.path,
+    value: editable.value,
+    stopButtonPropagation: true,
+    classes: {
+      wrap: 'info-edit',
+      editor: 'info-editor',
+      button: 'info-save',
+      saveButton: 'info-save-run',
+      reloadButton: 'info-save-reload',
+      overwriteButton: 'info-save-over',
+      dirty: 'info-dirty',
+      status: 'info-edit-status',
+      bar: 'info-savebar',
+    },
+    onInput: (value) => {
+      editable.onInput(value);
+      syncCodeEditorView(view, editable, value);
+    },
+    onSave: editable.onSave,
+    onReload: editable.onReload,
+    onOverwrite: editable.onOverwrite,
+    onMount: editable.onMount,
   });
-  reload.addEventListener('click', (event) => {
-    event.stopPropagation();
-    editable.onReload();
-  });
-  overwrite.addEventListener('click', (event) => {
-    event.stopPropagation();
-    editable.onOverwrite();
-  });
-  editor.addEventListener('click', (event) => {
-    event.stopPropagation();
-  });
-  editor.addEventListener('input', () => {
-    editable.onInput(editor.value);
-    sync();
-  });
-  const bar = document.createElement('div');
-  bar.className = 'info-savebar';
-  bar.append(save, reload, overwrite, dirty, status);
-  wrap.append(editor, bar);
-  sync();
-  editable.onMount?.(editor);
-  return wrap;
+  codeEditorViews.set(view.wrap, view);
+  syncCodeEditorView(view, editable, editable.value);
+  return view.wrap;
 }
 
 function renderInfoCard(card: InfoCardModel, options: InfoCardOptions): HTMLElement {
@@ -1954,7 +1826,7 @@ function naturalNodeWidth(node: FlowNode): number {
   const weight = nodeWeightLabel(node);
   const weightWidth = weight === null ? 0 : 8 + textWidth(weight, BADGE_FONT);
   const typeWidth = textWidth(nodeTypeLabel(node), TYPE_FONT, TYPE_LETTER_SPACING);
-  const seen = node.firstSeen > 0 ? clock(node.firstSeen) : '';
+  const seen = node.firstSeen > 0 ? formatClock(node.firstSeen, 'seconds') : '';
   const timeWidth = seen === '' ? 0 : 8 + textWidth(seen, TIME_FONT);
   const subtitle = node.subtitle ?? '';
   const subWidth = subtitle === '' ? 0 : textWidth(subtitle, SUB_FONT) + timeWidth;
@@ -2104,12 +1976,6 @@ function prepare(snapshot: FlowSnapshot): void {
     neighbors.get(edge.from)?.add(edge.to);
     neighbors.get(edge.to)?.add(edge.from);
   }
-  const traceElements = snapshot.nodes.filter(isInteractedElement).sort((left, right) => {
-    const leftTime = left.firstSeen > 0 ? left.firstSeen : left.lastSeen;
-    const rightTime = right.firstSeen > 0 ? right.firstSeen : right.lastSeen;
-    if (leftTime !== rightTime) return leftTime - rightTime;
-    return left.title.localeCompare(right.title, 'es') || left.id.localeCompare(right.id);
-  });
   model = {
     snapshot,
     layout,
@@ -2119,7 +1985,6 @@ function prepare(snapshot: FlowSnapshot): void {
     outgoing,
     incoming,
     neighbors,
-    traceElements,
     runtimeReachable: computeRuntimeReachable(snapshot),
     middleware: null,
     baseHeight: layout.height,
@@ -3125,7 +2990,7 @@ function nodeCardModel(node: FlowNode): InfoCardModel {
   const weight = nodeWeightLabel(node);
   const badge = badgeText(node);
   const meta = [weight ?? '', badge].filter((part) => part !== '').join(' · ');
-  const seen = node.firstSeen > 0 ? clock(node.firstSeen) : '';
+  const seen = node.firstSeen > 0 ? formatClock(node.firstSeen, 'seconds') : '';
   const subtitle = [node.subtitle ?? '', seen].filter((part) => part !== '').join(' · ');
   return {
     ...card,
@@ -3204,7 +3069,6 @@ function refreshNodeCards(): void {
   const typing = active instanceof HTMLTextAreaElement && active.classList.contains('info-editor');
   for (const view of nodeViews.values()) {
     if (view.card === null) continue;
-    if (typing && view.card.contains(active)) continue;
     const placed = model.layout.positions.get(view.node.id);
     if (placed === undefined) continue;
     const card = nodeCardModel(view.node);
@@ -3212,12 +3076,13 @@ function refreshNodeCards(): void {
     if (key === view.cardKey) continue;
     const built = buildNodeCard(placed);
     if (built === null) continue;
+    if (typing && view.card.contains(active)) transplantFocusedEditor(active, built.root);
     view.card.replaceWith(built.root);
     view.card = built.root;
     view.cardKey = built.key;
     applyNodeViewState(view);
   }
-  syncFocusedCodeEditor();
+  syncCodeEditors();
   correctNodeCardHeights();
 }
 
@@ -3245,9 +3110,59 @@ function correctNodeCardHeights(onlyMissing = false): void {
   cardHeightPass = false;
 }
 
+interface FocusedNodeCard {
+  id: string;
+  editor: HTMLTextAreaElement;
+}
+
+function focusedNodeCard(): FocusedNodeCard | null {
+  const active = document.activeElement;
+  if (!(active instanceof HTMLTextAreaElement) || !active.classList.contains('info-editor')) {
+    return null;
+  }
+  const root = active.closest<HTMLElement>('.info-card[data-card-id^="canvas:"]');
+  const cardId = root?.dataset.cardId;
+  if (root === null || cardId === undefined) return null;
+  const id = cardId.slice('canvas:'.length);
+  const view = nodeViews.get(id);
+  if (
+    view === undefined ||
+    view.card !== root ||
+    model?.nodesById.has(id) !== true ||
+    !model.viewNodes.some((entry) => entry.id === id) ||
+    !model.layout.positions.has(id)
+  ) {
+    return null;
+  }
+  return { id, editor: active };
+}
+
+function transplantFocusedEditor(editor: HTMLTextAreaElement, card: HTMLElement): void {
+  const wrap = card.querySelector<HTMLElement>('.info-edit');
+  if (wrap === null) return;
+  const view = codeEditorViews.get(wrap);
+  if (view === undefined || view.editor.dataset.codePath !== editor.dataset.codePath) return;
+  view.editor.replaceWith(editor);
+  view.editor = editor;
+  const path = editor.dataset.codePath;
+  const buffer = path === undefined ? undefined : codeBuffers.get(path);
+  syncCodeEditorView(
+    view,
+    {
+      loading: buffer === undefined || buffer.loading,
+      dirty: buffer?.dirty ?? false,
+      conflict: buffer?.conflict ?? false,
+      error: buffer?.error ?? null,
+    },
+    buffer?.text ?? '',
+    true,
+  );
+}
+
 function clearNodeCards(): void {
   for (const view of nodeViews.values()) unmountNodeCard(view);
-  nodeCardWorld()?.replaceChildren();
+  const world = nodeCardWorld();
+  if (world !== null) world.replaceChildren();
   for (const key of [...infoProviders.keys()]) {
     if (key.startsWith('canvas:')) infoProviders.delete(key);
   }
@@ -3255,6 +3170,7 @@ function clearNodeCards(): void {
 
 function renderGraph(): void {
   const focus = captureCodeFocus();
+  const focusedCard = compactMode ? null : focusedNodeCard();
   const svg = svgById('map-svg');
   svg.replaceChildren();
   clearNodeCards();
@@ -3309,7 +3225,6 @@ function renderGraph(): void {
   const group = svgElement('g');
   viewport = group;
   group.style.transformOrigin = '0 0';
-  group.style.willChange = 'transform';
   svg.append(group);
 
   const branches = svgElement('g');
@@ -3334,7 +3249,19 @@ function renderGraph(): void {
   }
   mountCellRoutes();
   updateVisibleViews();
-  if (state.open) syncJsonRail();
+  if (focusedCard !== null) {
+    const view = nodeViews.get(focusedCard.id);
+    const placed = model.layout.positions.get(focusedCard.id);
+    if (view === undefined || placed === undefined || view.card === null) {
+      focusedCard.editor.remove();
+    } else {
+      transplantFocusedEditor(focusedCard.editor, view.card);
+      view.card.style.left = `${String(placed.x)}px`;
+      view.card.style.top = `${String(placed.y)}px`;
+      view.card.style.width = `${String(placed.width)}px`;
+      applyNodeViewState(view);
+    }
+  }
   refreshFrozenTip();
   correctNodeCardHeights();
   restoreCodeFocus(focus);
@@ -3420,7 +3347,7 @@ function createNodeGroup(placed: FlowPlacedNode): SVGGElement {
   if (badge !== '') {
     group.append(svgText('badge', width - CARD_TEXT_RIGHT, 14, badge));
   }
-  const seen = node.firstSeen > 0 ? clock(node.firstSeen) : '';
+  const seen = node.firstSeen > 0 ? formatClock(node.firstSeen, 'seconds') : '';
   const timeWidth = seen === '' ? 0 : 8 + textWidth(seen, TIME_FONT);
   group.append(
     svgText(
@@ -3682,16 +3609,16 @@ function selectTableCell(tableId: string, columnName: string, rowIndex: number |
   if (table === null || table === undefined || node === undefined) return;
   pickedCell = { tableId, column: columnName.toLowerCase(), rowIndex };
   selectedId = tableId;
+  appliedFocusNodeId = null;
   selectionHighlight = true;
   hideSearchResults();
   hideTip();
   closeNodeMenu();
   startCellFlash(table, columnName, rowIndex);
-  renderDetail(node);
   renderGraph();
-  syncJsonRail();
   renderStatus();
   highlightCell(table, columnName, rowIndex);
+  sendMapToolCommand({ type: 'select-cell', tableId, column: columnName, rowIndex });
 }
 
 function createTableNodeGroup(
@@ -4144,9 +4071,7 @@ function applyScopeView(): void {
     selectedId = null;
     selectionHighlight = false;
     highlightScope = null;
-    const detail = element('map-detail');
-    detail.hidden = true;
-    detail.replaceChildren();
+    sendMapToolCommand({ type: 'clear-selection' });
   }
   applyDisplayScope(scope);
   renderGraph();
@@ -4199,9 +4124,7 @@ function setKindMode(mode: 'all' | 'read' | 'write'): void {
     selectedId = null;
     selectionHighlight = false;
     highlightScope = null;
-    const detail = element('map-detail');
-    detail.hidden = true;
-    detail.replaceChildren();
+    sendMapToolCommand({ type: 'clear-selection' });
   }
   renderGraph();
   if (scope === null) {
@@ -4282,6 +4205,7 @@ function toggleNodeCard(id: string): void {
   applyDisplayScope(scopeForView());
   renderGraph();
   renderStatus();
+  sendMapToolCommand({ type: 'toggle-node', nodeId: id });
 }
 
 function sectionKey(prefixes: readonly string[]): string {
@@ -4303,16 +4227,11 @@ function toggleSection(key: string): void {
   const exchange = json || key.startsWith('req:') || key.startsWith('route:');
   const canvas =
     json || key.startsWith('node:') || key.startsWith('sql:') || key.startsWith('code:');
-  if (json) jsonRailSignature = '';
   if (exchange) middlewareSignature = '';
+  sendMapToolCommand({ type: 'toggle-section', key });
   if (!state.open) return;
-  if (json) syncJsonRail();
   if (exchange) renderMiddleware();
   if (canvas) refreshNodeCards();
-  if (selectedId !== null && model !== null) {
-    const node = model.nodesById.get(selectedId);
-    if (node !== undefined) renderDetail(node);
-  }
   refreshFrozenTip();
 }
 
@@ -4377,9 +4296,9 @@ function setTrafficMode(mode: TrafficMode): void {
   const scope = scopeForView();
   if (selectedId !== null && scope !== null && !scope.has(selectedId)) {
     selectedId = null;
-    const detail = element('map-detail');
-    detail.hidden = true;
-    detail.replaceChildren();
+    selectionHighlight = false;
+    highlightScope = null;
+    sendMapToolCommand({ type: 'clear-selection' });
   }
   if (model !== null) {
     applyDisplayScope(scope);
@@ -4464,10 +4383,6 @@ function applyFiltersAndSelection(): void {
   for (const view of edgeViews.values()) {
     applyPlanViewState(view);
   }
-
-  for (const [id, button] of traceButtons) {
-    button.classList.toggle('is-selected', selectedId === id);
-  }
 }
 
 function locationText(node: FlowNode): string | null {
@@ -4507,7 +4422,6 @@ function querySummary(node: FlowNode): string | null {
 let jsonMovementsLive: readonly FlowJsonMovement[] = [];
 let jsonCaptureLive: FlowJsonCaptureState | null = null;
 let jsonCaptureLiveSet = false;
-let jsonRailSignature = '';
 const jsonMovementBodies = new Map<string, string>();
 const jsonFormattedBodies = new Map<string, { source: string; text: string | null }>();
 let jsonMovementIndex = new Map<string, FlowJsonMovement>();
@@ -4525,11 +4439,6 @@ let jsonRouteByRequest = new Map<string, string>();
 const requestDetails = new Map<string, FlowRequestDetail>();
 const requestBodies = new Map<string, CapturedBody>();
 let middlewareRowViews: MiddlewareRowView[] = [];
-
-function stripQuery(value: string): string {
-  const index = value.indexOf('?');
-  return index === -1 ? value : value.slice(0, index);
-}
 
 function jsonPathMatches(pattern: string, path: string): boolean {
   const left = stripQuery(pattern);
@@ -4765,82 +4674,14 @@ function formatJsonText(cacheId: string, body: string | null): { text: string } 
   return text === null ? null : { text };
 }
 
-function jsonScopeKey(): string {
-  const scope = scopeForView();
-  return scope === null ? '' : [...scope].sort().join(',');
-}
-
-function jsonExpansionKey(movements: readonly FlowJsonMovement[]): string {
-  return movements
-    .map((movement) => (sectionExpanded.has(`json:${movement.id}`) ? '1' : '0'))
-    .join('');
-}
-
-function syncJsonRail(): void {
-  const capture = jsonCaptureLiveSet ? jsonCaptureLive : (state.jsonCapture ?? null);
-  const captureKey = capture === null ? '' : `${String(capture.ok)}|${capture.error ?? ''}`;
-  const sorted = visibleJsonMovements().sort((left, right) => right.at - left.at);
-  const signature = `${signatureOf(sorted)}#${captureKey}#${pickedCellText() ?? ''}#${jsonScopeKey()}#${jsonExpansionKey(sorted)}`;
-  if (signature === jsonRailSignature) return;
-  jsonRailSignature = signature;
-  renderJsonRail(sorted, capture);
-}
-
-function signatureOf(movements: readonly FlowJsonMovement[]): string {
-  const parts: string[] = [];
-  for (const movement of movements) {
-    parts.push(
-      `${movement.id}:${String(movement.at)}:${String(movement.count)}:${
-        movement.truncated ? '1' : '0'
-      }:${movement.body === null ? '0' : String(movement.body.length)}`,
-    );
-  }
-  return parts.join('|');
-}
-
-function jsonEmptyMessage(
-  capture: FlowJsonCaptureState | null,
-  surface: 'rail' | 'middleware',
-): string {
+function jsonEmptyMessage(capture: FlowJsonCaptureState | null): string {
   if (capture !== null && !capture.ok) {
     return capture.error ?? 'La captura JSON no está disponible.';
   }
   const cellValue = pickedCellText();
   if (cellValue !== null) return `Ningún cuerpo JSON contiene «${cellValue}».`;
   if (scopeForView() !== null) return 'No hay cuerpos JSON en el alcance actual.';
-  if (surface === 'rail') {
-    return capture === null
-      ? 'Conecta el backend con Node Inspector para capturar JSON.'
-      : 'La captura está activa; aún no hay cuerpos JSON en el backend.';
-  }
   return 'Aún no hay cuerpos JSON de petición o respuesta en tránsito.';
-}
-
-function renderJsonRail(
-  movements: readonly FlowJsonMovement[],
-  capture: FlowJsonCaptureState | null,
-): void {
-  const title = element('map-json-title');
-  const list = element('map-json-list');
-  title.textContent = `Movimientos JSON · ${String(movements.length)}`;
-  list.replaceChildren();
-  if (movements.length === 0) {
-    const empty = document.createElement('div');
-    empty.className = 'empty';
-    empty.textContent = jsonEmptyMessage(capture, 'rail');
-    list.append(empty);
-    return;
-  }
-  for (const movement of movements) {
-    const card = cardForJsonMovement(movement);
-    list.append(
-      mountInfoCard(
-        card,
-        { variant: 'rail', rows: 'all', className: 'json-item' },
-        jsonCardProvider(movement.id),
-      ),
-    );
-  }
 }
 
 function applyFlowJsonState(next: FlowJsonState): void {
@@ -4863,15 +4704,13 @@ function applyFlowJsonState(next: FlowJsonState): void {
   }
   for (const key of jsonFormattedBodies.keys()) {
     const id = key.split('\u0000')[0] ?? key;
-    if (!alive.has(id)) jsonFormattedBodies.delete(key);
+    if (!id.startsWith('body:') && !alive.has(id)) jsonFormattedBodies.delete(key);
   }
   jsonMovementsLive = movements;
   jsonMovementIndexDirty = true;
-  jsonRailSignature = '';
   middlewareSignature = '';
   renderStatus();
   if (state.open) {
-    syncJsonRail();
     renderMiddleware();
     refreshFrozenTip();
   }
@@ -4922,10 +4761,6 @@ function applyFlowRequestState(next: FlowRequestState): void {
   if (!state.open) return;
   renderMiddleware();
   refreshNodeCards();
-  if (selectedId !== null && model !== null) {
-    const node = model.nodesById.get(selectedId);
-    if (node !== undefined && node.type === 'request') renderDetail(node);
-  }
   refreshFrozenTip();
 }
 
@@ -5014,7 +4849,7 @@ function requestDetailRows(detail: FlowRequestDetail): InfoRow[] {
   pushInfoRow(rows, 'Origen', ORIGIN_LABEL[detail.origin] ?? detail.origin);
   pushInfoRow(rows, 'Tipo', detail.resourceType);
   pushInfoRow(rows, 'MIME', detail.mimeType);
-  pushInfoRow(rows, 'Hora', clock(detail.wallStartedAt));
+  pushInfoRow(rows, 'Hora', formatClock(detail.wallStartedAt, 'seconds'));
   pushInfoRow(rows, 'Iniciador', initiatorSummary(detail));
   pushInfoRow(rows, 'Error', detail.error);
   pushInfoRow(
@@ -5368,14 +5203,13 @@ function routeQueryNodes(node: FlowNode): FlowNode[] {
   return queries;
 }
 
-function cardForRouteSide(
-  rowKey: string,
+function routeSideRows(
   node: FlowNode | null,
   movement: FlowJsonMovement | null,
+  detail: RequestPick['detail'],
   pick: RequestPick,
-): InfoCardModel {
-  const detail = pick.detail;
-  const cardId = `route:${rowKey}`;
+  queries: FlowNode[],
+): InfoRow[] {
   const method = node?.method ?? movement?.method ?? detail?.method ?? null;
   const path = node?.path ?? movement?.path ?? detail?.path ?? null;
   const rows: InfoRow[] = [];
@@ -5409,7 +5243,6 @@ function cardForRouteSide(
   } else {
     pushInfoRow(rows, 'Cuerpo devuelto', 'sin cuerpo JSON capturado');
   }
-  const queries = node === null ? [] : routeQueryNodes(node);
   pushInfoRow(rows, 'Consultas', queries.length === 0 ? null : String(queries.length));
   if (detail !== null && pick.count > 1) {
     pushInfoRow(
@@ -5423,7 +5256,14 @@ function cardForRouteSide(
   }
   pushInfoRow(rows, 'Nota', node?.note ?? null);
   if (node === null) pushInfoRow(rows, 'Nodo', 'sin ruta asociada en el grafo');
+  return rows;
+}
 
+function routeSideSections(
+  cardId: string,
+  detail: RequestPick['detail'],
+  queries: FlowNode[],
+): InfoSection[] {
   const sections: InfoSection[] = [];
   for (const query of queries) {
     const sql = query.sql;
@@ -5471,6 +5311,22 @@ function cardForRouteSide(
       });
     }
   }
+  return sections;
+}
+
+function cardForRouteSide(
+  rowKey: string,
+  node: FlowNode | null,
+  movement: FlowJsonMovement | null,
+  pick: RequestPick,
+): InfoCardModel {
+  const detail = pick.detail;
+  const cardId = `route:${rowKey}`;
+  const method = node?.method ?? movement?.method ?? detail?.method ?? null;
+  const path = node?.path ?? movement?.path ?? detail?.path ?? null;
+  const queries = node === null ? [] : routeQueryNodes(node);
+  const rows = routeSideRows(node, movement, detail, pick, queries);
+  const sections = routeSideSections(cardId, detail, queries);
   const location = node === null ? null : locationText(node);
   const status = node === null ? null : requestStatus(node);
   return infoCard({
@@ -5877,7 +5733,7 @@ function renderMiddleware(): void {
     if (rows.length === 0) {
       const capture = jsonCaptureLiveSet ? jsonCaptureLive : (state.jsonCapture ?? null);
       if (sides) grid.append(document.createElement('div'));
-      grid.append(middlewareNote(jsonEmptyMessage(capture, 'middleware')));
+      grid.append(middlewareNote(jsonEmptyMessage(capture)));
       if (sides) grid.append(document.createElement('div'));
     }
     for (const row of rows) {
@@ -5993,7 +5849,7 @@ function reachableNodeList(id: string): FlowNode[] {
 function requestLine(node: FlowNode): string {
   const base = `${node.method ?? ''} ${node.path ?? node.title}`.trim();
   const summary = requestSummary(node);
-  const time = node.firstSeen > 0 ? `${clock(node.firstSeen)} · ` : '';
+  const time = node.firstSeen > 0 ? `${formatClock(node.firstSeen, 'seconds')} · ` : '';
   return `${time}${summary === null ? base : `${base} · ${summary}`}`;
 }
 
@@ -6020,32 +5876,6 @@ function tableQueryLine(query: TableQueryData): string {
   return `${label} · ${query.functionNode?.title ?? 'consulta directa'} · ${
     query.runtime ? 'RUNTIME' : 'STATIC'
   }`;
-}
-
-function renderDetail(node: FlowNode): void {
-  const detail = element('map-detail');
-  const children: HTMLElement[] = [
-    mountInfoCard(cardForNode(node), { variant: 'detail', rows: 'all' }, nodeInfoProvider(node.id)),
-  ];
-  if (node.type === 'table') {
-    const table = tableDataOf(node);
-    const picked =
-      table !== null && pickedCell !== null && pickedCell.tableId === table.id ? pickedCell : null;
-    if (table !== null && picked !== null) {
-      const card = cardForCell(table.id, picked.column, picked.rowIndex);
-      if (card !== null) {
-        children.push(
-          mountInfoCard(
-            card,
-            { variant: 'detail', rows: 'all' },
-            cellInfoProvider(table.id, picked.column, picked.rowIndex),
-          ),
-        );
-      }
-    }
-  }
-  detail.replaceChildren(...children);
-  detail.hidden = false;
 }
 
 function pageSelector(node: FlowNode | undefined): string | null {
@@ -6102,8 +5932,8 @@ function selectNode(id: string): void {
   const table = node.type === 'table' ? tableDataOf(node) : null;
   if (table !== null) startCellFlash(table, null, null);
   selectedId = id;
+  appliedFocusNodeId = null;
   selectionHighlight = true;
-  renderDetail(node);
   if (table !== null) {
     renderGraph();
   } else {
@@ -6111,11 +5941,11 @@ function selectNode(id: string): void {
     mountCellRoutes();
     renderMiddleware();
   }
-  syncJsonRail();
   hideSearchResults();
   renderStatus();
   highlightInPage(node);
   hideTip();
+  sendMapToolCommand({ type: 'select-node', nodeId: id });
 }
 
 function clearSelection(): void {
@@ -6123,15 +5953,13 @@ function clearSelection(): void {
   const hadFocus = focusScope !== null;
   const hadCell = pickedCell !== null;
   selectedId = null;
+  appliedFocusNodeId = null;
   selectionHighlight = false;
   highlightScope = null;
   if (pickedCell !== null) {
     pickedCell = null;
     clearCellFlash();
   }
-  const detail = element('map-detail');
-  detail.hidden = true;
-  detail.replaceChildren();
   if (hadFocus) {
     focusScope = null;
     focusOriginId = null;
@@ -6142,10 +5970,8 @@ function clearSelection(): void {
     mountCellRoutes();
     renderStatus();
   }
-  if (hadCell) {
-    renderMiddleware();
-    syncJsonRail();
-  }
+  if (hadCell) renderMiddleware();
+  sendMapToolCommand({ type: 'clear-selection' });
 }
 
 function syncTipBlock(): void {
@@ -6519,13 +6345,13 @@ function focusFromNode(id: string, direction: FocusDirection = 'both'): void {
   focusScope = involvedScope(id, direction);
   focusOriginId = id;
   selectedId = id;
+  appliedFocusNodeId = id;
   selectionHighlight = false;
-  renderDetail(node);
-  // «Solo esos» sigue mandando: el enfoque se cruza con el subgrafo del evento
-  // en vez de saltar a las peticiones generales de la sesión.
+  // El enfoque conserva el subgrafo del evento al ocultar el resto del mapa.
   applyScopeView();
   hideSearchResults();
   highlightInPage(node);
+  sendMapToolCommand({ type: 'focus-node', nodeId: id });
 }
 
 function compareSearchNodes(left: FlowNode, right: FlowNode): number {
@@ -6624,67 +6450,6 @@ function renderSearchResults(): void {
   appendSearchPage();
 }
 
-function traceButton(node: FlowNode): HTMLButtonElement {
-  const button = document.createElement('button');
-  button.type = 'button';
-  button.className = 'map-trace';
-  bindNodeInfo(button, node.id);
-  button.classList.toggle('is-selected', selectedId === node.id);
-  const tag = document.createElement('span');
-  tag.className = 'tag';
-  tag.textContent = `${nodeTypeLabel(node)} · ${truncate(node.title, 24)}`;
-  const name = document.createElement('span');
-  name.className = 'name';
-  name.textContent = truncate(node.subtitle ?? 'sin detalle', 34);
-  const meta = document.createElement('span');
-  meta.className = 'meta';
-  const summary = eventSummary(node) ?? `${String(node.occurrences)} interacciones`;
-  meta.textContent = `${summary}${node.lastSeen > 0 ? ` · ${clock(node.lastSeen)}` : ''}`;
-  button.append(tag, name, meta);
-  button.addEventListener('click', () => {
-    focusFromNode(node.id);
-  });
-  return button;
-}
-
-function appendTracePage(): void {
-  if (traceShown >= traceNodes.length) return;
-  const list = element('map-trace-list');
-  list.querySelector('.paged-foot')?.remove();
-  const end = Math.min(traceNodes.length, traceShown + PAGE_SIZE);
-  for (let index = traceShown; index < end; index += 1) {
-    const node = traceNodes[index];
-    if (node === undefined) continue;
-    const button = traceButton(node);
-    list.append(button);
-    traceButtons.set(node.id, button);
-  }
-  traceShown = end;
-  if (traceShown < traceNodes.length) {
-    const foot = document.createElement('div');
-    foot.className = 'paged-foot';
-    foot.textContent = `${String(traceShown)} de ${String(traceNodes.length)} · desplázate para ver más`;
-    list.append(foot);
-  }
-}
-
-function renderTraces(): void {
-  const list = element('map-trace-list');
-  list.replaceChildren();
-  traceButtons = new Map();
-  traceNodes = model?.traceElements ?? [];
-  traceShown = 0;
-  element('map-traces-title').textContent = `Interacciones · ${String(traceNodes.length)}`;
-  if (traceNodes.length === 0) {
-    const empty = document.createElement('div');
-    empty.className = 'empty';
-    empty.textContent = 'Aún no hay interacciones en la página.';
-    list.append(empty);
-    return;
-  }
-  appendTracePage();
-}
-
 function renderStats(): void {
   syncBusy();
   const stats = element('map-stats');
@@ -6697,17 +6462,17 @@ function renderStats(): void {
   const structures = snapshot.nodes.filter((node) => node.type === 'structure').length;
   const assets = snapshot.nodes.filter((node) => node.type === 'asset').length;
   const parts = [
-    `${String(data.interactions)} interacciones`,
-    `${String(data.files)} archivos`,
-    `${String(data.controls)} controles`,
-    `${String(structures)} estructuras`,
-    `${String(assets)} recursos CSS/JS`,
-    `${String(data.forms)} formularios`,
-    `${String(data.clicks)} clics`,
-    `${String(data.requests)} peticiones`,
-    `${String(data.routes)} rutas`,
+    countLabel(data.interactions, 'interacción', 'interacciones'),
+    countLabel(data.files, 'archivo', 'archivos'),
+    countLabel(data.controls, 'control', 'controles'),
+    countLabel(structures, 'estructura', 'estructuras'),
+    countLabel(assets, 'recurso CSS/JS', 'recursos CSS/JS'),
+    countLabel(data.forms, 'formulario', 'formularios'),
+    countLabel(data.clicks, 'clic', 'clics'),
+    countLabel(data.requests, 'petición', 'peticiones'),
+    countLabel(data.routes, 'ruta', 'rutas'),
     `${String(data.queries)} SQL`,
-    `${String(data.tables)} tablas`,
+    countLabel(data.tables, 'tabla', 'tablas'),
     `${String(data.databases)} BD`,
   ];
   if (data.externalRequests > 0) {
@@ -6717,6 +6482,10 @@ function renderStats(): void {
     parts.push(`${String(data.preflightRequests)} preflight fuera del mapa`);
   }
   stats.textContent = parts.join(' · ');
+}
+
+function countLabel(count: number, singular: string, plural: string): string {
+  return `${String(count)} ${count === 1 ? singular : plural}`;
 }
 
 function renderEventFilter(): void {
@@ -6750,6 +6519,7 @@ function renderEventFilter(): void {
     select.append(option);
   }
   select.value = eventFilter ?? '';
+  syncFilterIndicator();
   select.disabled = available.length === 0;
   syncEventOnly();
 }
@@ -6840,21 +6610,18 @@ async function saveAndCloseMap(): Promise<void> {
   const saved = await saveAllCodeBuffers();
   if (!saved) return;
   hideCloseGuard();
-  ipcRenderer.send(BROWSER_PANEL_CHANNELS.map, false);
+  ipcRenderer.send(BROWSER_PANEL_CHANNELS.mapCloseDecision, { decision: 'save' });
 }
 
-function discardAndCloseMap(): void {
-  codeBuffers.clear();
+async function discardAndCloseMap(): Promise<void> {
+  const result = await runCodeCommand({ type: 'discard-all-code' });
+  if (!result.ok) return;
   codeReveal.clear();
-  pushCodeDirty();
   hideCloseGuard();
-  ipcRenderer.send(BROWSER_PANEL_CHANNELS.map, false);
+  ipcRenderer.send(BROWSER_PANEL_CHANNELS.mapCloseDecision, { decision: 'discard' });
 }
 
-function renderStatus(): void {
-  const status = element('map-status');
-  status.replaceChildren();
-  if (!state.open) return;
+function renderStatusCapture(): void {
   const dirty = dirtyCodePaths();
   if (dirty.length > 0) {
     addStatusBox(
@@ -6887,7 +6654,10 @@ function renderStatus(): void {
         'is-error',
       );
     } else {
-      const last = jsonCapture.lastAt === null ? '' : ` · último ${clock(jsonCapture.lastAt)}`;
+      const last =
+        jsonCapture.lastAt === null
+          ? ''
+          : ` · último ${formatClock(jsonCapture.lastAt, 'seconds')}`;
       addStatusBox(
         `JSON en runtime · ${jsonCapture.hooks.join(', ')} · ${String(
           jsonCapture.movements,
@@ -6902,27 +6672,34 @@ function renderStatus(): void {
       '',
     );
   }
+}
+
+function renderStatusSnapshotState(): boolean {
   if (state.snapshot === null) {
     if (!state.building && state.error === null) {
       addStatusBox('Sin datos todavía.', 'is-empty');
     }
-    return;
+    return false;
   }
   if (state.snapshot.nodes.length === 0 && !state.building) {
     addStatusBox(
       'Sin datos todavía. Interactúa con la página o espera tráfico del backend.',
       'is-empty',
     );
-    return;
+    return false;
   }
   if (!state.building && state.snapshot.stack.backend === null) {
     addStatusBox(
       state.snapshot.stack.workspaceOpen
         ? 'Sin rutas de backend indexadas: el mapa muestra el frente y el tráfico observado.'
-        : 'Sin proyecto abierto: abre la carpeta del backend en el IDE para indexar rutas, SQL y base de datos.',
+        : 'Abre el proyecto para identificar rutas y consultas SQL.',
       'is-empty',
     );
   }
+  return true;
+}
+
+function renderStatusScope(): void {
   if (
     trafficMode === 'interacted' &&
     focusScope === null &&
@@ -6930,88 +6707,139 @@ function renderStatus(): void {
     model.runtimeReachable.size === 0
   ) {
     addStatusBox(
-      'Modo «Solo lo que interactuaste»: todavía no hay interacciones registradas.',
+      'Interacciones · todavía no hay interacciones registradas.',
       'is-empty',
     );
   } else if (trafficMode === 'interacted' && focusScope === null && model !== null) {
     const requests = model.viewNodes.filter((node) => node.type === 'request').length;
     const routes = model.viewNodes.filter((node) => node.type === 'route').length;
     addStatusBox(
-      `Modo «Solo lo que interactuaste»: ${String(model.viewNodes.length)} nodos · ${String(
-        requests,
-      )} peticiones · ${String(routes)} rutas · el resto oculto.`,
+      [
+        'Interacciones',
+        countLabel(model.viewNodes.length, 'nodo', 'nodos'),
+        countLabel(requests, 'petición', 'peticiones'),
+        countLabel(routes, 'ruta', 'rutas'),
+      ].join(' · '),
       '',
     );
   }
   if (eventOnly && model !== null && eventFilter === null) {
     addStatusBox(
-      '«Solo esos» esperando un evento: todavía no hay eventos registrados en la página.',
+      'No hay eventos registrados. Interactúa con la página o desmarca «Ocultar el resto del mapa».',
       'is-empty',
     );
   }
-  if (statusFilter !== null && model !== null) {
-    const key = statusFilter;
-    const matches = statusMatchCount(key);
-    const box = document.createElement('div');
-    box.className = matches === 0 ? 'box is-empty' : 'box';
-    const text = document.createElement('span');
-    text.textContent =
-      matches === 0
-        ? `Sin peticiones con estado ${statusKeyLabel(key)}.`
-        : `Estado ${statusKeyLabel(key)}: ${String(matches)} ${
-            matches === 1 ? 'petición' : 'peticiones'
-          } · ${String(model.viewNodes.length)} nodos visibles`;
-    const action = document.createElement('button');
-    action.type = 'button';
-    action.className = 'action';
-    action.textContent = 'Quitar filtro';
-    action.addEventListener('click', () => {
-      setStatusFilter(null);
-      renderStatusFilter();
-    });
-    box.append(text, action);
-    status.append(box);
+}
+
+function appendStatusFilterBox(status: HTMLElement): void {
+  if (statusFilter === null || model === null) return;
+  const key = statusFilter;
+  const matches = statusMatchCount(key);
+  const box = document.createElement('div');
+  box.className = matches === 0 ? 'box is-empty' : 'box';
+  const text = document.createElement('span');
+  text.textContent =
+    matches === 0
+      ? `Sin peticiones con estado ${statusKeyLabel(key)}.`
+      : `Estado ${statusKeyLabel(key)}: ${String(matches)} ${
+          matches === 1 ? 'petición' : 'peticiones'
+        } · ${String(model.viewNodes.length)} nodos visibles`;
+  const action = document.createElement('button');
+  action.type = 'button';
+  action.className = 'action';
+  action.textContent = 'Quitar filtro';
+  action.addEventListener('click', () => {
+    setStatusFilter(null);
+    renderStatusFilter();
+  });
+  box.append(text, action);
+  status.append(box);
+}
+
+function renderStatusFocus(status: HTMLElement): void {
+  if (focusScope === null || focusOriginId === null || model === null) return;
+  const origin = model.nodesById.get(focusOriginId);
+  const box = document.createElement('div');
+  box.className = 'box';
+  const text = document.createElement('span');
+  const routeCount = model.viewNodes.filter((node) => node.type === 'route').length;
+  const label =
+    origin === undefined ? '' : `${nodeTypeLabel(origin)} «${truncate(origin.title, 40)}»`;
+  text.textContent = `Enfoque: ${label} · ${String(routeCount)} rutas · ${String(
+    model.viewNodes.length,
+  )} nodos visibles`;
+  const action = document.createElement('button');
+  action.type = 'button';
+  action.className = 'action';
+  action.textContent = 'Quitar enfoque';
+  action.addEventListener('click', () => {
+    clearSelection();
+  });
+  box.append(text, action);
+  status.append(box);
+}
+
+function syncFilterIndicator(): void {
+  const count = Number(kindMode !== 'all') + Number(statusFilter !== null) +
+    Number(eventFilter !== null || eventOnly);
+  const toggle = element('map-filters-toggle');
+  const label = count === 0 ? 'Filtros' : `Filtros (${String(count)})`;
+  if (toggle.textContent !== label) toggle.textContent = label;
+  toggle.classList.toggle('is-on', count > 0);
+}
+
+function renderStatus(): void {
+  syncFilterIndicator();
+  const status = element('map-status');
+  status.replaceChildren();
+  if (!state.open) return;
+  renderStatusCapture();
+  if (!renderStatusSnapshotState()) return;
+  renderStatusScope();
+  appendStatusFilterBox(status);
+  renderStatusFocus(status);
+}
+
+function setMapPopover(name: 'filters' | 'help' | null, restoreFocus = false): void {
+  const previous = mapPopover;
+  mapPopover = name;
+  const entries: Array<['filters' | 'help', string, string]> = [
+    ['filters', 'map-filters-toggle', 'map-filters-popover'],
+    ['help', 'map-help-toggle', 'map-help-popover'],
+  ];
+  for (const [key, buttonId, popoverId] of entries) {
+    const open = key === name;
+    document.getElementById(buttonId)?.setAttribute('aria-expanded', open ? 'true' : 'false');
+    const popover = document.getElementById(popoverId);
+    if (popover === null) continue;
+    popover.hidden = !open;
+    if (open) popover.querySelector<HTMLElement>('button, input, select')?.focus();
   }
-  if (focusScope !== null && focusOriginId !== null && model !== null) {
-    const origin = model.nodesById.get(focusOriginId);
-    const box = document.createElement('div');
-    box.className = 'box';
-    const text = document.createElement('span');
-    const routeCount = model.viewNodes.filter((node) => node.type === 'route').length;
-    const label =
-      origin === undefined ? '' : `${nodeTypeLabel(origin)} «${truncate(origin.title, 40)}»`;
-    text.textContent = `Enfoque: ${label} · ${String(routeCount)} rutas · ${String(
-      model.viewNodes.length,
-    )} nodos visibles`;
-    const action = document.createElement('button');
-    action.type = 'button';
-    action.className = 'action';
-    action.textContent = 'Quitar enfoque';
-    action.addEventListener('click', () => {
-      clearSelection();
-    });
-    box.append(text, action);
-    status.append(box);
+  if (restoreFocus && previous !== null && previous !== name) {
+    document
+      .getElementById(previous === 'filters' ? 'map-filters-toggle' : 'map-help-toggle')
+      ?.focus();
   }
+}
+
+function toggleMapPopover(name: 'filters' | 'help'): void {
+  setMapPopover(mapPopover === name ? null : name);
 }
 
 function setOpenUi(open: boolean): void {
   const map = document.getElementById('map');
   if (map !== null) map.hidden = !open;
   document.body.classList.toggle('map-open', open);
-  const toggle = document.getElementById('map-toggle');
-  if (toggle === null) return;
-  toggle.textContent = open ? 'Volver' : 'Mapa';
-  toggle.classList.toggle('is-on', open);
-  toggle.setAttribute('aria-pressed', open ? 'true' : 'false');
 }
 
 function resetViewOnOpen(): void {
+  setMapPopover(null);
   closeTip();
   closeNodeMenu();
   hideCloseGuard();
   shiftHeld = false;
   selectedId = null;
+  appliedFocusNodeId = null;
   selectionHighlight = false;
   highlightScope = null;
   eventFilter = null;
@@ -7034,9 +6862,6 @@ function resetViewOnOpen(): void {
   element<HTMLInputElement>('map-search').value = '';
   hideSearchResults();
   viewReady = false;
-  const detail = element('map-detail');
-  detail.hidden = true;
-  detail.replaceChildren();
 }
 
 interface StackStage {
@@ -7109,9 +6934,11 @@ function stackStages(snapshot: FlowSnapshot): StackStage[] {
   const observedSql = snapshot.nodes.some(
     (node) => node.type === 'query' && node.evidence.includes('RUNTIME'),
   );
-  const pageMeta = `${String(snapshot.stats.controls)} controles · ${String(
-    snapshot.stats.forms,
-  )} formularios${interactions === 0 ? '' : ` · ${String(interactions)} interacciones`}`;
+  const pageMeta = [
+    countLabel(snapshot.stats.controls, 'control', 'controles'),
+    countLabel(snapshot.stats.forms, 'formulario', 'formularios'),
+    ...(interactions > 0 ? [countLabel(interactions, 'interacción', 'interacciones')] : []),
+  ].join(' · ');
   return [
     {
       id: 'html',
@@ -7126,11 +6953,9 @@ function stackStages(snapshot: FlowSnapshot): StackStage[] {
       id: 'frontend',
       tech: stack.frontend?.label ?? 'Frontend',
       meta:
-        stack.frontend === null
-          ? counts.handler === 0
-            ? 'sin framework detectado'
-            : `${String(counts.handler)} handlers`
-          : `detectado · ${String(counts.handler)} handlers`,
+        stack.frontend === null && counts.handler === 0
+          ? 'sin framework detectado'
+          : countLabel(counts.handler, 'manejador', 'manejadores'),
       title:
         stack.frontend === null
           ? 'No se detectó React, Vue, Angular, Svelte, Astro, Solid, Remix, Next.js ni Nuxt en la página.'
@@ -7260,11 +7085,69 @@ function renderStack(): void {
   }
 }
 
+function sameStrings(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+export function applyMapToolState(next: MapToolState): void {
+  const previous = mapToolState;
+  const expandedChanged =
+    previous === null || !sameStrings(previous.expandedNodes, next.expandedNodes);
+  const sectionsChanged =
+    previous === null || !sameStrings(previous.expandedSections, next.expandedSections);
+  const codeChanged =
+    previous === null || JSON.stringify(previous.codeBuffers) !== JSON.stringify(next.codeBuffers);
+  const selectionChanged = previous?.selectedNodeId !== next.selectedNodeId;
+  const focusChanged = appliedFocusNodeId !== next.focusNodeId;
+  const cellChanged =
+    JSON.stringify(previous?.selectedCell ?? null) !== JSON.stringify(next.selectedCell);
+  applyingMapToolState = true;
+  mapToolState = next;
+  expandedNodes.clear();
+  for (const id of next.expandedNodes) expandedNodes.add(id);
+  for (const id of [...expandedHeights.keys()]) {
+    if (!expandedNodes.has(id)) expandedHeights.delete(id);
+  }
+  sectionExpanded.clear();
+  for (const key of next.expandedSections) sectionExpanded.add(key);
+  const previousCodeBuffers = new Map(codeBuffers);
+  codeBuffers.clear();
+  for (const buffer of Object.values(next.codeBuffers)) {
+    const old = previousCodeBuffers.get(buffer.path);
+    codeBuffers.set(buffer.path, {
+      ...buffer,
+      baseText: buffer.dirty ? (old?.baseText ?? buffer.text) : buffer.text,
+    });
+  }
+  if (focusChanged && next.focusNodeId !== null) {
+    appliedFocusNodeId = next.focusNodeId;
+    focusFromNode(next.focusNodeId);
+  } else if (focusChanged && next.focusNodeId === null) {
+    appliedFocusNodeId = null;
+  }
+  if (selectionChanged || cellChanged) {
+    if (next.selectedNodeId === null) clearSelection();
+    else if (next.selectedCell !== null && next.selectedCell.tableId === next.selectedNodeId) {
+      selectTableCell(
+        next.selectedCell.tableId,
+        next.selectedCell.column,
+        next.selectedCell.rowIndex,
+      );
+    } else selectNode(next.selectedNodeId);
+  }
+  if (state.open && model !== null) {
+    if (expandedChanged || sectionsChanged || codeChanged) refreshCodeSurfaces();
+    renderStatus();
+  }
+  applyingMapToolState = false;
+}
+
 function applyFlowMapState(next: FlowMapState): void {
   const opening = next.open && !state.open;
   state = next;
   setOpenUi(state.open);
   if (!state.open) {
+    setMapPopover(null);
     endColumnResize();
     hideTip();
     closeNodeMenu();
@@ -7322,14 +7205,11 @@ function applyFlowMapState(next: FlowMapState): void {
       focusScope = null;
       focusOriginId = null;
       focusDirection = 'both';
-      const detail = element('map-detail');
-      detail.hidden = true;
-      detail.replaceChildren();
+      sendMapToolCommand({ type: 'clear-selection' });
     }
     renderEventFilter();
     renderStatusFilter();
     renderSearchResults();
-    renderTraces();
     renderStack();
   } else {
     const changed = model === null || model.snapshot.revision !== snapshot.revision || opening;
@@ -7368,21 +7248,49 @@ function applyFlowMapState(next: FlowMapState): void {
           fitToNodes([...fitScope]);
         }
       }
-      renderTraces();
       renderStack();
-      if (selectedId !== null) {
-        const node = model?.nodesById.get(selectedId);
-        if (node === undefined) {
-          clearSelection();
-        } else {
-          renderDetail(node);
-        }
+      if (selectedId !== null && model?.nodesById.has(selectedId) !== true) {
+        clearSelection();
       }
     }
   }
   renderStats();
   renderStatus();
-  if (state.open) syncJsonRail();
+}
+
+function createToolbarLayout(): () => void {
+  const bar = element('map-bar');
+  const menu = element('map-more');
+  const toggle = element('map-help-toggle');
+  // El mismo control conserva sus listeners y su valor al cambiar de contenedor.
+  const groups = [
+    ['map-order', 930], ['map-compact-label', 660], ['map-fit', 555],
+    ['map-scope', 480], ['map-zoom-out', 360], ['map-zoom-in', 360],
+  ] as const;
+  const controls = groups.map(([id, minimum]) => {
+    const control = element(id);
+    const anchor = document.createComment(id);
+    control.before(anchor);
+    return { control, anchor, minimum };
+  });
+  return () => {
+    const width = bar.clientWidth;
+    if (width === 0) return;
+    for (const { control, anchor, minimum } of controls) {
+      const collapsed = width < minimum;
+      if (collapsed === (control.parentElement === menu)) continue;
+      const focused = document.activeElement;
+      const restore = focused instanceof HTMLElement && control.contains(focused);
+      if (collapsed) menu.append(control);
+      else anchor.after(control);
+      if (restore) (collapsed && mapPopover !== 'help' ? toggle : focused).focus();
+    }
+    const more = menu.childElementCount > 0;
+    if (toggle.textContent === (more ? '···' : '?')) return;
+    toggle.textContent = more ? '···' : '?';
+    toggle.title = more ? 'Más opciones y ayuda del mapa' : 'Ayuda del mapa';
+    toggle.setAttribute('aria-label', toggle.title);
+  };
 }
 
 function initFlowMap(): void {
@@ -7391,32 +7299,24 @@ function initFlowMap(): void {
   const svg = svgById('map-svg');
   const search = element<HTMLInputElement>('map-search');
   const results = element('map-results');
-  const traces = element('map-traces');
   const eventSelect = element<HTMLSelectElement>('map-event');
   const statusSelect = element<HTMLSelectElement>('map-status-filter');
 
-  const toggle = document.getElementById('map-toggle');
-  if (toggle !== null) {
-    toggle.addEventListener('click', () => {
-      ipcRenderer.send(BROWSER_PANEL_CHANNELS.map, !state.open);
-    });
-  }
-  const modeButton = document.getElementById('map-mode');
-  if (modeButton !== null) {
-    modeButton.addEventListener('click', () => {
-      ipcRenderer.send(BROWSER_PANEL_CHANNELS.map, true);
-    });
-  }
-  const pageButton = document.getElementById('map-page');
-  if (pageButton !== null) {
-    pageButton.addEventListener('click', () => {
-      ipcRenderer.send(BROWSER_PANEL_CHANNELS.map, false);
-    });
-  }
-  resizeObserver = new ResizeObserver(() => {
+  const layoutBar = createToolbarLayout();
+  resizeObserver = new ResizeObserver((entries) => {
+    if (entries.some((entry) => entry.target.id === 'map-bar')) layoutBar();
     scheduleViewportUpdate();
   });
   resizeObserver.observe(svg);
+  resizeObserver.observe(element('map-bar'));
+  element<HTMLButtonElement>('map-filters-toggle').addEventListener('click', () => {
+    layoutBar();
+    toggleMapPopover('filters');
+  });
+  element<HTMLButtonElement>('map-help-toggle').addEventListener('click', () => {
+    layoutBar();
+    toggleMapPopover('help');
+  });
   element<HTMLButtonElement>('map-fit').addEventListener('click', () => {
     if (focusScope !== null) {
       fitToNodes([...focusScope]);
@@ -7468,10 +7368,11 @@ function initFlowMap(): void {
     void saveAndCloseMap();
   });
   element<HTMLButtonElement>('map-guard-discard').addEventListener('click', () => {
-    discardAndCloseMap();
+    void discardAndCloseMap();
   });
   element<HTMLButtonElement>('map-guard-cancel').addEventListener('click', () => {
     hideCloseGuard();
+    ipcRenderer.send(BROWSER_PANEL_CHANNELS.mapCloseDecision, { decision: 'cancel' });
   });
 
   search.addEventListener('input', () => {
@@ -7497,13 +7398,9 @@ function initFlowMap(): void {
       appendSearchPage();
     }
   });
-  traces.addEventListener('scroll', () => {
-    if (traces.scrollTop + traces.clientHeight >= traces.scrollHeight - 32) {
-      appendTracePage();
-    }
-  });
   eventSelect.addEventListener('change', () => {
     eventFilter = asEvent(eventSelect.value);
+    syncFilterIndicator();
     if (eventFilter === null) {
       if (!eventOnly) {
         syncEventOnly();
@@ -7551,6 +7448,8 @@ function initFlowMap(): void {
     if (!state.open) return;
     const target = event.target;
     if (target instanceof Element) {
+      if (target instanceof HTMLElement && target.isContentEditable) return;
+      if (target.closest('textarea, [contenteditable="true"]') !== null) return;
       const body = target.closest('.info-body');
       if (body instanceof HTMLElement && body.scrollHeight > body.clientHeight) return;
     }
@@ -7586,10 +7485,15 @@ function initFlowMap(): void {
   window.addEventListener(
     'pointerdown',
     (event) => {
-      if (menuNodeId === null) return;
       const target = event.target;
       if (target instanceof Element && target.closest('#map-menu') !== null) return;
       closeNodeMenu();
+      if (
+        mapPopover !== null &&
+        !(target instanceof Element && target.closest('.map-popover-wrap'))
+      ) {
+        setMapPopover(null);
+      }
     },
     true,
   );
@@ -7658,12 +7562,12 @@ function initFlowMap(): void {
     }
     ctrlPending = false;
     if (event.key !== 'Escape') return;
-    if (editing) {
-      target.blur();
+    if (closeGuardOpen()) {
+      document.getElementById('map-guard-cancel')?.click();
       return;
     }
-    if (closeGuardOpen()) {
-      hideCloseGuard();
+    if (editing) {
+      target.blur();
       return;
     }
     if (tipFrozen) {
@@ -7672,6 +7576,10 @@ function initFlowMap(): void {
     }
     if (menuNodeId !== null) {
       closeNodeMenu();
+      return;
+    }
+    if (mapPopover !== null) {
+      setMapPopover(null, true);
       return;
     }
     if (!results.hidden) {
@@ -7692,6 +7600,7 @@ function initFlowMap(): void {
   window.addEventListener('blur', () => {
     setMapShiftHeld(false);
     ctrlPending = false;
+    setMapPopover(null);
     closeNodeMenu();
   });
 }

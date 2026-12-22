@@ -1886,6 +1886,11 @@ del controlador conservan lo ya capturado, pero el inspector no reenvía lo ante
 estático sigue disponible siempre. El coste es que apagar y encender la inspección reinicia la
 conexión CDP del backend en lugar de reutilizarla.
 
+**Revisión (2026-11-29):** el análisis de seguridad completo también exige inspección activa.
+`scanSecurity()` sin inspección devuelve un reporte de error en español y no envía comandos
+`Debugger` ni `CSS`; el panel deshabilita «Reanalizar» y explica cómo habilitarlo. Así se elimina la
+excepción previa de un escaneo explícito que activaba dominios CDP fuera del interruptor.
+
 ## ADR-069 — Evidencia directa por coincidencia de ubicación archivo:línea(:columna)
 
 **Contexto:** varias correlaciones se etiquetaban `direct` con solo coincidir el nombre de la
@@ -2061,7 +2066,7 @@ es fija por CSS explícito; la desplegada se mide (`offsetHeight` → `expandedH
 ancho no cambia al desplegar, basta una pasada de corrección protegida por `cardHeightPass`. Las
 tablas son la excepción deliberada: no montan tarjeta y su despliegue sigue siendo la rejilla SQL
 del SVG con interacción por celda. La tarjeta que contiene el editor con foco no se reconstruye:
-`syncFocusedCodeEditor` la sincroniza en sitio y `captureCodeFocus`/`restoreCodeFocus` conservan el
+`syncCodeEditors` la sincroniza en sitio y `captureCodeFocus`/`restoreCodeFocus` conservan el
 `scrollTop` del textarea.
 
 **Consecuencia:** una sola ruta de expansión y una sola ficha para todas las superficies, con texto
@@ -2186,3 +2191,268 @@ coincidencias se mantiene con contador 0 y caja de estado «Sin peticiones con e
 nodo y se combina con alcance, evento y «Solo esos». Como el resto de filtros del mapa, es una vista
 sobre el grafo: no demuestra que esas rutas se ejecutaran ni que el error lo causara el nodo
 mostrado.
+
+## ADR-078 — La SQL capturada fuera del manejador se asocia a la ruta por ventana también en el grafo
+
+**Contexto:** «Ver interacciones» aísla la cadena de un nodo recorriendo solo las aristas del
+snapshot. Un elemento que muestra un dato del backend (p. ej. un precio formateado) tiene la cadena
+elemento → petición → ruta → función, pero la consulta SQL suele ejecutarse en un servicio o
+repositorio cuyo archivo y línea caen fuera del rango del manejador indexado. La vía de traza
+(`projectRuntimeQuery`) ya asociaba esa SQL a la ruta por ventana de 3 s, mientras que la vía
+runtime/hover (`projectCapturedQuery`) solo enlazaba por sitio de llamada (`findFunctionNode`): la
+consulta quedaba huérfana y el aislamiento no la alcanzaba desde el elemento. Las dos vías
+divergían y el mapa no marcaba el origen SQL que el tooltip sí insinuaba.
+
+**Decisión:** unificar la asociación en el grafo sin tocar protocolo ni controller.
+`projectCapturedQuery` conserva la preferencia por el sitio de llamada —más precisa— y, cuando
+ninguna función indexada cubre ese archivo:línea, recurre a `sqlWindowFunctions(observedAt)`: las
+funciones de ruta cuya petición capturada cubre la observación con la misma ventana que el
+controller (`wallStartedAt - 150 ms` … `wallStartedAt + durationMs + 3000 ms`, espejo de
+`INSPECTION_LEEWAY_MS` / `INSPECTION_WINDOW_MS`). Se descartan preflight y tráfico externo, y las
+peticiones sin ruta casada. La arista `QUERIES` resultante es `heuristic` con nota «asociación por
+ruta y ventana de 3 s»; reutiliza `requests` y `runtimeSql` que ya entran al grafo. Si ninguna
+ventana cubre la consulta, esta sigue huérfana con «Sin función asociada»: no se inventa evidencia.
+El respaldo solo dispara cuando no hay función por sitio de llamada, así que no degrada una arista
+`direct` existente.
+
+**Consecuencia:** la cadena de procedencia del elemento alcanza la SQL de servicio y su tabla/base
+bajo «Ver interacciones», igual que la vía de traza y que el diseño documentado (§6). Sigue siendo
+heurística por ruta y ventana, nunca linaje demostrado, y no promete asociar una petición concreta a
+una consulta ni un grafo de llamadas.
+
+## ADR-079 — El mapa acumula procedencia con cualquier hover; el modo solo limita lo que se enseña
+
+**Contexto:** ADR-070 fija que cada modo de inspección enseña solo su categoría en el tooltip y el
+panel acoplado. Esa regla se había extendido de más al registro de evidencia: `inspectHover` calculaba
+`withHandler = mode !== 'html'` y solo llamaba a `recordRuntimeResolution` si `resolved && mode !==
+'html'`. Como el modo por defecto es `html` (HTML/CSS), hacer hover sobre una celda que muestra un dato
+del backend (p. ej. `RD$1,234.00`) no registraba ninguna procedencia: el grafo no recibía arista
+`PROVENANCE` elemento → petición y «Ver interacciones» se quedaba en la ascendencia HTML (una sola
+arista `CONTAINS`, cero rutas). El texto y los `dataValues` del elemento sí se leen siempre en
+`elementInfo`, así que el respaldo por contenido (`findJsonTextMatches`, incluido el numérico) podía
+enlazar la celda con su petición capturada sin necesidad del costoso recorrido de página; bastaba con
+no suprimir el registro en modo html.
+
+**Decisión:** separar la acumulación de evidencia del modo de visualización. `inspectHover` llama a
+`recordRuntimeResolution` para cualquier hover resuelto (`if (resolved)`), sin condicionarse al modo.
+El modo sigue gobernando exclusivamente lo que muestran el tooltip y el panel (ADR-070): en html no se
+resuelve la procedencia de página (`withHandler` sigue siendo `mode !== 'html'`), pero el respaldo por
+contenido sobre el texto ya leído alimenta el ledger del grafo. Dos retoques en la misma ruta:
+(1) en `hoverProvenance`, el respaldo por contenido solo se suprime cuando la procedencia de página ya
+resolvió una petición capturada o una ruta (`runtimeResolved`); si tiene datos pero no logró mapearlos
+—la petición salió del búfer o no casa con el índice—, el respaldo numérico aún dibuja la cadena desde
+el texto, en vez de dejar un enlace muerto. (2) En `recordRuntimeResolution`, la identidad (`direct`)
+solo se concede cuando la procedencia de página mapeó una petición capturada real (`runtime.request !==
+null`); si la petición usada viene del respaldo por contenido, el enlace es `heuristic` aunque la página
+haya etiquetado datos por identidad (ADR-069).
+
+**Consecuencia:** un elemento hovered en el modo por defecto acumula su cadena elemento → petición →
+ruta → función → SQL y «Ver interacciones» la aísla completa, sin que el usuario tenga que cambiar de
+modo. La evidencia del grafo es independiente del modo de visualización; ADR-070 queda restringido a
+tooltip y panel, no al ledger. El respaldo por contenido sigue siendo heurístico y rotulado como tal:
+no se presenta como linaje demostrado ni se fuerza una coincidencia que no casa por source maps.
+
+## ADR-080 — Shell único, estado de herramientas y temas compartidos
+
+**Contexto:** el IDE, el navegador y el mapa se abrían en superficies distintas, sin un estado común
+de posición y tamaño. El usuario pidió una sola ventana, herramientas laterales desplazables y
+desprendibles, y el lenguaje visual claro/oscuro de la página pública del proyecto.
+**Decisión:** el proceso principal posee un `ShellState` versionado y validado con Zod. Tema,
+activación de procedencia, superposición, vista Aplicación/Mapa y estado de cada herramienta se
+transmiten por canales `shell:*` a las superficies registradas. El renderer coloca sus paneles con
+rectángulos y divisores; el mapa nativo conserva el mismo `WebContentsView` al pasar entre la ventana
+principal y una ventana host. Ocultar o desprender no reconstruye la vista ni detiene la captura. Los
+tokens visuales viven en `@bdt/protocol` y se inyectan en renderer, chrome, panel y mapa, con variante
+clara y oscuro. Las ventanas desprendidas se registran por identidad de `WebContents` y siguen
+exigiendo `senderFrame === mainFrame`.
+**Consecuencia:** todas las herramientas comparten una sola fuente de estado y tema; no hay rutas
+paralelas de apertura del mapa. El costo es un gestor de ciclo de vida adicional y la necesidad de
+mover vistas nativas sin recrearlas. La página inspeccionada nunca recibe estos canales.
+
+## ADR-081 — Procedencia cromática no destructiva y por rangos de texto
+
+**Contexto:** Shift solo mostraba el tooltip y no existía una superposición permanente. Un valor como
+`USD$ 1000` necesita distinguir el literal frontend del dato JSON dentro del mismo elemento sin
+alterar el DOM de la aplicación inspeccionada ni inventar offsets.
+**Decisión:** la procedencia se representa con un DTO de categoría, confianza y rangos sobre nodos de
+texto. El mundo aislado `bdt-inspector-world` dibuja contornos y rectángulos sobre `Range` y
+`getBoundingClientRect`, sin envolver ni reemplazar texto real. La vista se activa solo con inspección
+habilitada y Shift o el modo Siempre; al desactivarla se eliminan barridos y superposiciones. La leyenda
+usa color y patrón de trazo. La evidencia de identidad conserva petición y ruta JSON; el respaldo por
+contenido es heurístico y lo no demostrado se marca como «Sin procedencia». Los nodos de texto
+modificados por JavaScript mientras la inspección está activa se rotulan como frontend heurístico;
+las coincidencias JSON siguen teniendo prioridad sobre esa clasificación.
+**Consecuencia:** la página conserva su DOM y comportamiento, mientras la UI explica fragmentos
+mixtos con evidencia honesta. El barrido tiene coste proporcional a los objetos visibles y se limita a
+la ventana activa; no se añaden topes artificiales ni escrituras en el proyecto.
+
+## ADR-082 — Una barra WCO y dueños canónicos para navegador, mapa e inspector
+
+**Contexto:** la barra HTML y el marco nativo formaban dos filas; navegación, inspección,
+Interacciones y Detalle aparecían en varias superficies; el inspector de React era un placeholder sin
+datos. El usuario pidió una sola barra superior y eliminar las rutas duplicadas sin perder funciones,
+aislamiento ni persistencia.
+
+**Decisión:** (1) **Una fila de 40 px:** `window-frame.ts` centraliza `titleBarStyle: 'hidden'` y
+`titleBarOverlay` en Windows/Linux, con `hiddenInset` en macOS. Los controles nativos de minimizar,
+maximizar/restaurar y cerrar siguen siendo de Electron; no se añade IPC para imitarlos. La barra HTML
+usa las variables `titlebar-area-*`, `app-region: drag` solo en zonas vacías y `no-drag` en controles.
+(2) **`ShellManager` manda:** vista Aplicación/Mapa, visibilidad, geometría, acoplamiento y desprendido
+viven en `ShellState`; el controller delega y notifica geometría/visibilidad de `map` e `inspector`.
+(3) **Chrome canónico:** el mismo `browser-chrome.cjs` funciona como `webContents` de ventana o
+`WebContentsView` integrado y es el único dueño de dirección, historial, recarga, inspección,
+Shift/Siempre, limpieza, desconexión y panel. Shift/Siempre actualiza `ShellPreferences`.
+(4) **Docks canónicos:** Interacciones y Detalle solo existen en los docks React conectados a
+`MapToolBridge`; se eliminan sus raíles nativos, render, selección, hover y expansión. La barra del
+mapa queda para controles del mapa, con Filtros y Ayuda en popovers que cierran con Escape.
+(5) **Inspector nativo único:** se elimina el placeholder React. La misma `panelView` se acopla,
+redimensiona o desprende sin recargarla; su ventana usa WCO y puede reacoplarse desde su cabecera.
+(6) **Cierre común:** mapa e inspector notifican sus buffers sucios al main. Desconectar, cerrar la
+ventana, cerrar la aplicación o cerrar el inspector desprendido usa el mismo diálogo
+Guardar/Descartar/Cancelar; un guard fallido no destruye las vistas ni marca los cambios como salvos.
+(7) **Inercia:** abrir el mapa o cambiar de vista no activa inspección, CDP ni drenajes; con el toggle
+OFF todas las superficies del mapa se ocultan y la captura sigue detenida.
+
+**Consecuencia:** hay una sola barra, una sola transición de vista y un dueño por acción. Las
+herramientas conservan identidad y estado al moverse entre ventanas, y la página inspeccionada sigue
+sin preload, IPC ni Node. El coste es coordinar vistas nativas y overlays desde el main; no se
+introducen dependencias nuevas ni controles de ventana propios.
+
+## ADR-083 — Panel Normal/Código, timeline mixta y correcciones de interacción del shell
+
+**Contexto:** los botones del panel conservaban bordes ajenos al diseño plano; el botón Mapa no tenía
+una función útil dentro del inspector; el separador podía seguir redimensionando sin movimiento;
+los menús del renderer quedaban parcialmente tapados por vistas nativas; y el mapa no ofrecía una
+cronología conjunta de tráfico e interacciones. El usuario pidió además una vista Código con las
+funcionalidades de Elements, extendida a la evidencia de frontend, backend, JSON y SQL.
+
+**Decisión:** (1) **Controles planos:** los botones del panel no dibujan bordes decorativos y el foco
+accesible se mantiene con contorno. El antiguo botón Mapa se sustituye por un switch Normal/Código;
+no abre una segunda vista del mapa ni duplica la navegación principal.
+(2) **Código bajo demanda:** la vista Código usa canales `browser-panel:code-*`, payloads Zod estrictos,
+preload aislado y comprobaciones de `sender`/`senderFrame` en el main. El árbol DOM se expande de forma
+perezosa y describe atributos, texto, shadow roots, templates y content documents. El detalle reúne
+reglas coincidentes, estilos computados, box model, listeners, accesibilidad, HTML externo y ruta JS.
+Las mutaciones cubren atributos, texto, HTML, propiedades CSS, ocultado, eliminación, duplicado,
+movimiento, scroll, resaltado y pseudoestados. `CSS` solo se habilita con inspección activa y se
+desactiva al apagarla; las referencias remotas temporales se liberan tras su uso.
+(3) **Una sola evidencia:** seleccionar un elemento desde Código abre una sesión con origen `code`, no
+simula un clic y clasifica sus peticiones como fondo. La pestaña Evidencia integra HTML/CSS, handler,
+backend, peticiones JSON, SQL y ejecución observada con sus etiquetas STATIC/RUNTIME y
+direct/heurística. Al seleccionar un nodo que no es Element se limpia la evidencia anterior.
+(4) **Separador estable:** el redimensionado usa captura de puntero, `event.buttons`, un fotograma por
+actualización y finalización por `lostpointercapture`, `pointercancel` o pérdida de foco; el pointerup
+no depende solo de llegar al separador.
+(5) **Menús sobre vistas nativas:** `menuOpen` es estado transitorio del renderer, no se persiste ni se
+envía por IPC. Mientras hay un menú abierto, `AppView` y `MapView` ocultan sus `WebContentsView`;
+aumentar `z-index` no basta porque una vista nativa se compone por encima del DOM.
+(6) **Timeline inferior:** la vista Mapa reutiliza el dock `console` para mostrar peticiones e
+interacciones ordenadas por hora compartida. Conserva búsqueda, «Solo peticiones», detalle de petición
+y enfoque de nodos existentes; no crea nodos ni aristas artificiales para peticiones ausentes del grafo.
+El pie declara que la hora compartida no demuestra causalidad.
+
+**Consecuencia:** el panel conserva una única superficie nativa con dos modos y añade inspección DOM
+real sin exponer IPC a la página ni activar dominios CDP con la inspección apagada. Los menús dejan de
+competir con el apilamiento nativo y el separador deja de derivar por eventos ajenos al arrastre. La
+timeline reúne la evidencia ya capturada sin convertir proximidad temporal en linaje causal. La vista
+Código modifica el DOM de la página inspeccionada solo por acciones explícitas del usuario.
+
+## ADR-084 — Consolidar por contrato y descomponer por responsabilidad
+
+**Contexto:** varias iteraciones dejaron copias funcionales y hotspots de complejidad en preload,
+renderer y análisis SQL. Fusionar superficies solo porque comparten nombres habría mezclado ciclos de
+vida y contratos: Mónaco y textareas, inspector y `MapToolBridge`, saneado y formato JSON, o layout y
+datos SQL no son equivalentes.
+
+**Decisión:** una implementación compartida solo sobrevive cuando el contrato observable es el mismo
+—entrada, salida, orden, errores, límites y efectos— y existe una prueba de caracterización. El estado
+y la geometría se extraen a modelos puros; las fábricas DOM reciben clases, callbacks y opciones de
+propagación para conservar cada superficie. Las optimizaciones algorítmicas deben mantener el digest de
+salida y demostrar p50/p95 con fixtures controladas; no se aceptan por percepción visual. Cada fase se
+mide con el mismo inventario AST y puede revertirse desde su propia instantánea.
+
+**Consecuencia:** bajan la duplicación y la complejidad ciclomática sin cambiar canales, payloads,
+evidencia ni interacción. La modularidad puede aumentar las LOC físicas y el número de funciones; por
+eso la reducción neta se informa por separado de la redundancia eliminada y nunca se usa como única
+medida de éxito.
+
+## ADR-085 — Preservar ediciones y reducir la ventana de conflicto de escritura
+
+**Contexto:** plegar y reabrir Código podía recargar disco después de un conflicto o error de guardado,
+perdiendo el texto editado. Además, comprobar `mtimeMs` solo antes de crear el temporal dejaba todo el
+tiempo de escritura sin detección de cambios externos. La rueda sobre el editor del mapa también podía
+cambiar el zoom en lugar de desplazar su texto.
+
+**Decisión:** un búfer solo se carga cuando no existe, está en vuelo sin edición/conflicto, o terminó con
+un fallo de lectura limpio; `dirty` y `conflict` bloquean cualquier recarga automática hasta una acción
+explícita. `writeTextAtomic` acepta un `mtimeMs` esperado opcional y repite la comprobación después de
+escribir el temporal, inmediatamente antes de `rename`; si cambia, elimina el temporal y conserva
+`FILE_CONFLICT`. `launch-settings` mantiene la llamada sin expectativa de mtime. La rueda sobre
+cualquier editable deja de propagarse al zoom del mapa.
+
+**Consecuencia:** las tres superficies conservan ediciones ante errores y la escritura detecta cambios
+ocurridos durante la creación del temporal. No se promete CAS: sigue existiendo una ventana entre el
+segundo `stat` y `rename`, la tolerancia de tiempo puede ocultar marcas restauradas y `RootScope` no
+bloquea sustituciones de enlaces o directorios durante la operación.
+
+## ADR-086 — MCP local con exploración por ramas
+
+**Contexto.** Para revisar una interacción o un nodo desconectado, una IA necesita consultar la
+sesión existente, seguir las referencias del mapa y abrir código sin incorporar capturas completas
+al contexto.
+
+**Decisión.** Un adaptador MCP por stdio conecta con el proceso principal de Electron mediante un
+puerto efímero en loopback. El usuario habilita el acceso por sesión. Un descriptor privado permite
+descubrir el puerto y autenticar al cliente. El main mantiene los límites de proceso y reutiliza el
+inspector, el shell y el grafo. Cada consulta enumera un nivel de la rama, y el detalle abre un
+ítem con referencias estables y paginación. Las acciones pasan por un contrato tipado.
+
+**Consecuencia.** Una sesión manual y una controlada por IA comparten la misma evidencia. El MCP
+puede mostrar aristas, confianza y lugares sin conexión. Las capturas completas, los cuerpos y las
+filas reales de SQL permanecen en la interfaz. La skill guía la investigación y el informe de causa
+o comprobación pendiente.
+
+## ADR-087 — Barras adaptativas y ancho efectivo del inspector
+
+El espacio para depurar depende de los paneles abiertos. El mapa mide su propia barra y mueve
+los controles secundarios a «Más». Cada acción conserva un único elemento, su estado y sus
+eventos. En el navegador, la vista nativa de 40 px recorta un desplegable vertical. «Sesión»
+sustituye temporalmente el contenido de la barra y se cierra con «Volver» o Escape.
+
+El proceso principal reserva 240 px para la página y 160 px para el inspector acoplado.
+Si ambos caben, limita el ancho del panel al espacio disponible. Si faltan píxeles, oculta
+el panel hasta recuperar espacio. El ajuste no altera la preferencia de ShellManager.
+El separador toma el ancho visible y mide el desplazamiento en coordenadas de pantalla
+porque el origen local se mueve durante el arrastre.
+
+La paleta compartida en `@bdt/protocol` alimenta las variables CSS, Monaco y los controles de
+ventana. Se mantienen los ciclos de vida independientes de React, las vistas nativas y la
+ayuda de procedencia en el mundo aislado.
+
+## ADR-088 — Arranque por proyecto y actualización del mapa
+
+Un aviso del observador de archivos podía restaurar la configuración de otra carpeta en pleno
+arranque. El formulario se inicializa al cambiar el identificador de proyecto. Cada carpeta
+conserva sus propios comandos y la clave global queda reservada para sesiones sin carpeta.
+La dirección, el puerto y el modo de la conexión activa proceden de su configuración efectiva.
+
+El inspector de Node puede responder mientras el backend aún prepara sus datos. Un arranque
+con inspector espera también la respuesta del servicio web y conserva el diagnóstico del
+proceso que falló. Las operaciones pendientes comprueban la identidad de la conexión antes
+de actuar sobre sus vistas. La validación de certificados permanece activa.
+
+El mapa agrupa en un temporizador los cambios de peticiones y JSON, con una marca por flujo.
+Abrir o limpiar sincroniza ambos. Cada registro de una vista reconstruye su caché de cuerpos,
+incluso cuando Electron conserva el WebContents tras una recarga. Los cambios de contenido
+conservan el árbol de nombres y rutas. El índice de rutas descarta lecturas obsoletas y solo
+se invalida por cambios de proyecto, directorios o archivos que puede analizar.
+
+## ADR-089 — Carga y guardado del editor
+
+La ventana de conexión y los paneles separados compartían el módulo de entrada de Monaco.
+El editor, sus lenguajes y su tema se cargan al mostrar el primer archivo editable de cada
+ventana. La primera apertura asume ese coste y muestra un aviso de carga.
+
+Una lectura pendiente pertenece a la instancia de pestaña que la solicitó. Al confirmar
+un guardado se actualizan el texto base y la fecha del archivo. Si el usuario ha seguido
+escribiendo, se conserva el borrador y la pestaña permanece abierta.

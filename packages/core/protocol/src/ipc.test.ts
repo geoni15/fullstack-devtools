@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { BdtError, ERROR_CODES, toIpcError } from './errors';
+import {
+  BdtError,
+  ERROR_CODES,
+  ipcFailure,
+  ipcInvalidPayload,
+  ipcUnauthorized,
+  toIpcError,
+} from './errors';
 import {
   BROWSER_BOUNDS_SCHEMA,
   BROWSER_SET_INSPECTION_SCHEMA,
@@ -161,5 +168,36 @@ describe('errores tipados', () => {
     const result = toIpcError(new Error('ruta secreta C:/datos'));
     expect(result.code).toBe('BDT_E_INTERNAL');
     expect(result.message).not.toContain('C:/datos');
+  });
+});
+
+describe('constructores de resultados IPC', () => {
+  it('fija el resultado de una petición no autorizada', () => {
+    expect(ipcUnauthorized()).toEqual({
+      ok: false,
+      error: { code: 'BDT_E_IPC_UNAUTHORIZED', message: 'Petición IPC no autorizada.' },
+    });
+  });
+
+  it('fija el resultado de un payload inválido', () => {
+    expect(ipcInvalidPayload()).toEqual({
+      ok: false,
+      error: { code: 'BDT_E_IPC_INVALID_PAYLOAD', message: 'Petición IPC inválida.' },
+    });
+  });
+
+  it('ipcFailure reutiliza toIpcError y oculta detalles de errores desconocidos', () => {
+    const typedError = new BdtError(ERROR_CODES.PATH_ESCAPE, 'Fuera de la raíz');
+    expect(ipcFailure(typedError)).toEqual({ ok: false, error: toIpcError(typedError) });
+
+    const result = ipcFailure(new Error('ruta secreta C:/datos'));
+    expect(result).toEqual({
+      ok: false,
+      error: {
+        code: 'BDT_E_INTERNAL',
+        message: 'Error interno del programa. Revisa el registro del proceso principal.',
+      },
+    });
+    if (!result.ok) expect(result.error.message).not.toContain('C:/datos');
   });
 });

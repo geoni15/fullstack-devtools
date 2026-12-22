@@ -1,7 +1,10 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useMemo, useState } from 'react';
+import { formatClock } from '@bdt/protocol';
 import type { ConsoleEntry, ConsoleLevel, ConsoleSource } from '@bdt/protocol';
 import { useBrowser } from '../state/browser-store';
+import { useStickToBottom } from '../hooks/useStickToBottom';
 import { CodeLink } from './CodeLink';
+import { FilterTabs } from './FilterTabs';
 
 type Filter = 'all' | ConsoleSource;
 
@@ -29,15 +32,6 @@ const PROBLEM_LEVELS: ReadonlySet<ConsoleLevel> = new Set(['warn', 'error', 'exc
 
 function isProblem(entry: ConsoleEntry): boolean {
   return PROBLEM_LEVELS.has(entry.level);
-}
-
-function formatTime(at: number): string {
-  const date = new Date(at);
-  const hours = String(date.getHours()).padStart(2, '0');
-  const minutes = String(date.getMinutes()).padStart(2, '0');
-  const seconds = String(date.getSeconds()).padStart(2, '0');
-  const millis = String(date.getMilliseconds()).padStart(3, '0');
-  return `${hours}:${minutes}:${seconds}.${millis}`;
 }
 
 function locationLabel(entry: ConsoleEntry): string {
@@ -77,7 +71,7 @@ const ConsoleRow = memo(function ConsoleRow({ entry }: { entry: ConsoleEntry }) 
       data-level={entry.level}
       data-testid="console-row"
     >
-      <span className="console-time">{formatTime(entry.at)}</span>
+      <span className="console-time">{formatClock(entry.at, 'milliseconds')}</span>
       <span className={`console-level level-${entry.level}`}>{LEVEL_LABEL[entry.level]}</span>
       <span className={`console-source source-${entry.source}`}>{SOURCE_LABEL[entry.source]}</span>
       <span className="console-text mono">{entry.text}</span>
@@ -98,8 +92,6 @@ export function ConsolePanel() {
   const connected = state.state?.connected ?? false;
   const [filter, setFilter] = useState<Filter>('all');
   const [problemsOnly, setProblemsOnly] = useState(false);
-  const listRef = useRef<HTMLDivElement | null>(null);
-  const stickRef = useRef(true);
 
   const problems = useMemo(() => entries.filter(isProblem).length, [entries]);
   const counts = useMemo<Record<Filter, number>>(
@@ -120,37 +112,22 @@ export function ConsolePanel() {
     [entries, filter, problemsOnly],
   );
 
-  useEffect(() => {
-    const node = listRef.current;
-    if (node !== null && stickRef.current) {
-      node.scrollTop = node.scrollHeight;
-    }
-  }, [visible.length]);
-
-  const handleScroll = (): void => {
-    const node = listRef.current;
-    if (node === null) return;
-    stickRef.current = node.scrollHeight - node.scrollTop - node.clientHeight < 24;
-  };
+  const { listRef, handleScroll } = useStickToBottom(visible.length);
 
   return (
     <div className="console-panel" data-testid="console-panel">
       <div className="activity-bar">
-        <div className="activity-filters" role="tablist" aria-label="Filtrar consola por origen">
-          {FILTERS.map((option) => (
-            <button
-              key={option.id}
-              type="button"
-              role="tab"
-              aria-selected={filter === option.id}
-              className={`activity-filter${filter === option.id ? ' is-active' : ''}`}
-              onClick={() => setFilter(option.id)}
-              data-testid={`console-filter-${option.id}`}
-            >
-              {option.label}
-              <span className="activity-count">{counts[option.id]}</span>
-            </button>
-          ))}
+        <FilterTabs
+          ariaLabel="Filtrar consola por origen"
+          className="activity-filters"
+          tabClassName="activity-filter"
+          countClassName="activity-count"
+          testIdPrefix="console-filter-"
+          options={FILTERS}
+          value={filter}
+          counts={counts}
+          onChange={setFilter}
+        >
           <button
             type="button"
             aria-pressed={problemsOnly}
@@ -161,19 +138,18 @@ export function ConsolePanel() {
             Solo problemas
             <span className="activity-count">{problems}</span>
           </button>
-        </div>
+        </FilterTabs>
         <span className="activity-meta">
           {connected
-            ? `Consola cronológica · ${String(entries.length)} ${entries.length === 1 ? 'entrada' : 'entradas'}`
-            : 'Consola · sin sesión'}
+            ? `${String(entries.length)} ${entries.length === 1 ? 'entrada' : 'entradas'}`
+            : 'Sin sesión'}
         </span>
       </div>
 
       <div className="console-list" ref={listRef} onScroll={handleScroll}>
         {!connected ? (
           <p className="empty-text">
-            Conecta el frontend y el backend en la pestaña Aplicación para ver los console.log,
-            advertencias, errores y excepciones de la página y del backend.
+            Conecta una aplicación para ver los mensajes del navegador y del backend.
           </p>
         ) : visible.length === 0 ? (
           <p className="empty-text">

@@ -15,17 +15,23 @@ export const IPC_CHANNELS = {
   browserDisconnect: 'browser:disconnect',
   browserReload: 'browser:reload',
   browserBounds: 'browser:bounds',
+  mapBounds: 'browser:map-bounds',
   browserSnapshot: 'browser:snapshot',
   browserClearRequests: 'browser:clear-requests',
   browserSetInspection: 'browser:set-inspection',
   browserFocus: 'browser:focus',
   browserSecurityScan: 'browser:security-scan',
   browserEvent: 'browser:event',
+  mcpState: 'mcp:state',
+  mcpSetEnabled: 'mcp:set-enabled',
+  mcpEnabled: 'mcp:enabled',
+  mcpActivity: 'mcp:activity',
 } as const;
 
 export type IpcChannel = (typeof IPC_CHANNELS)[keyof typeof IPC_CHANNELS];
 
 export const NO_PAYLOAD_SCHEMA = z.undefined();
+export const MCP_SET_ENABLED_SCHEMA = z.strictObject({ enabled: z.boolean() });
 
 export const READ_FILE_REQUEST_SCHEMA = z.strictObject({
   path: z.string().min(1).max(4096),
@@ -43,8 +49,8 @@ export const CODE_LOCATION_REQUEST_SCHEMA = z.strictObject({
   endLine: z.number().int().min(1).max(10_000_000).nullable().optional(),
 });
 
-export const MAP_DIRTY_SCHEMA = z.strictObject({
-  paths: z.array(z.string().min(1).max(4096)).max(200),
+export const MAP_CLOSE_DECISION_SCHEMA = z.strictObject({
+  decision: z.enum(['save', 'discard', 'cancel']),
 });
 
 export const BROWSER_TARGETS_REQUEST_SCHEMA = z.strictObject({

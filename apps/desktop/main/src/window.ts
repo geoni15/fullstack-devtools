@@ -2,6 +2,7 @@ import { BrowserWindow } from 'electron';
 import { APP_INDEX_URL } from './config';
 import type { Logger } from './logger';
 import { guardWebContents, hardenSession } from './security';
+import { windowFrameOptions } from './window-frame';
 
 export interface MainWindowOptions {
   preloadPath: string;
@@ -16,8 +17,8 @@ export function createMainWindow(options: MainWindowOptions): BrowserWindow {
     minWidth: 1024,
     minHeight: 640,
     show: false,
-    backgroundColor: '#0e1116',
-    title: 'Backend DevTools Desktop',
+    ...windowFrameOptions('dark'),
+    title: 'Fullstack DevTools Desktop',
     autoHideMenuBar: true,
     webPreferences: {
       preload: options.preloadPath,

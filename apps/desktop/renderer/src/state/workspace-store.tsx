@@ -17,6 +17,7 @@ export type OpenTab =
       path: string;
       name: string;
       status: 'ready';
+      instance: symbol;
       content: string;
       buffer: string;
       dirty: boolean;
@@ -50,9 +51,9 @@ type Action =
   | { type: 'activate'; path: string }
   | { type: 'add-tab'; tab: OpenTab }
   | { type: 'edit-tab'; path: string; buffer: string }
-  | { type: 'write-tab'; path: string; file: FileContent }
+  | { type: 'write-tab'; before: ReadyTab; file: FileContent; saved?: boolean }
   | { type: 'external-tab'; path: string }
-  | { type: 'close-tab'; path: string }
+  | { type: 'close-tab'; path: string; onlyIfClean: boolean }
   | { type: 'reveal'; target: CodeRevealTarget }
   | { type: 'dismiss-error' };
 
@@ -118,19 +119,21 @@ function reducer(state: WorkspaceState, action: Action): WorkspaceState {
     case 'write-tab':
       return {
         ...state,
-        tabs: state.tabs.map((tab) =>
-          tab.path === action.path && tab.status === 'ready'
-            ? {
-                ...tab,
-                content: action.file.content,
-                buffer: action.file.content,
-                dirty: false,
-                size: action.file.size,
-                mtimeMs: action.file.mtimeMs,
-                externalChange: false,
-              }
-            : tab,
-        ),
+        tabs: state.tabs.map((tab) => {
+          if (tab.status !== 'ready' || tab.instance !== action.before.instance) return tab;
+          if (!action.saved && tab !== action.before) return tab;
+          // El disco confirma el texto enviado. El usuario puede haber seguido escribiendo.
+          const buffer = action.saved ? tab.buffer : action.file.content;
+          return {
+            ...tab,
+            content: action.file.content,
+            buffer,
+            dirty: buffer !== action.file.content,
+            size: action.file.size,
+            mtimeMs: action.file.mtimeMs,
+            externalChange: false,
+          };
+        }),
       };
     case 'external-tab':
       return {
@@ -146,6 +149,7 @@ function reducer(state: WorkspaceState, action: Action): WorkspaceState {
       if (closingIndex === -1) {
         return state;
       }
+      if (action.onlyIfClean && readyTabAt(state.tabs, action.path)?.dirty) return state;
       const tabs = state.tabs.filter((tab) => tab.path !== action.path);
       if (state.activePath !== action.path) {
         return { ...state, tabs };
@@ -172,6 +176,7 @@ function readyTab(path: string, name: string, file: FileContent): OpenTab {
     path,
     name,
     status: 'ready',
+    instance: Symbol(),
     content: file.content,
     buffer: file.content,
     dirty: false,
@@ -197,7 +202,7 @@ export interface WorkspaceContextValue {
   openWorkspace(): Promise<void>;
   openFile(node: FileNode): Promise<void>;
   activateTab(path: string): void;
-  closeTab(path: string): void;
+  closeTab(path: string, onlyIfClean?: boolean): void;
   editTab(path: string, buffer: string): void;
   saveTab(path: string, force?: boolean): Promise<boolean>;
   reloadTab(path: string): Promise<void>;
@@ -211,6 +216,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }): ReactN
   const [state, dispatch] = useReducer(reducer, INITIAL_STATE);
   const revealNonce = useRef(0);
   const tabsRef = useRef<OpenTab[]>([]);
+  const saving = useRef(new Set<symbol>());
   tabsRef.current = state.tabs;
 
   // El aviso del watcher no dice qué archivo cambió: se relee solo lo que ya está abierto.
@@ -218,16 +224,18 @@ export function WorkspaceProvider({ children }: { children: ReactNode }): ReactN
   const syncOpenTabs = useCallback(async (): Promise<void> => {
     const paths = tabsRef.current.filter((tab) => tab.status === 'ready').map((tab) => tab.path);
     for (const path of paths) {
-      if (readyTabAt(tabsRef.current, path) === null) continue;
+      const before = readyTabAt(tabsRef.current, path);
+      if (before === null) continue;
       const result = await bdt.readFile(path);
       if (!result.ok) continue;
       const current = readyTabAt(tabsRef.current, path);
-      if (current === null || result.value.mtimeMs === current.mtimeMs) continue;
+      if (current === null || current.instance !== before.instance ||
+          current.mtimeMs !== before.mtimeMs || result.value.mtimeMs === current.mtimeMs) continue;
       if (current.dirty) {
         dispatch({ type: 'external-tab', path });
         continue;
       }
-      dispatch({ type: 'write-tab', path, file: result.value });
+      dispatch({ type: 'write-tab', before: current, file: result.value });
     }
   }, []);
 
@@ -358,8 +366,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }): ReactN
     dispatch({ type: 'activate', path });
   }, []);
 
-  const closeTab = useCallback((path: string): void => {
-    dispatch({ type: 'close-tab', path });
+  const closeTab = useCallback((path: string, onlyIfClean = false): void => {
+    dispatch({ type: 'close-tab', path, onlyIfClean });
   }, []);
 
   const editTab = useCallback((path: string, buffer: string): void => {
@@ -367,45 +375,64 @@ export function WorkspaceProvider({ children }: { children: ReactNode }): ReactN
   }, []);
 
   const reloadTab = useCallback(async (path: string): Promise<void> => {
+    const before = readyTabAt(tabsRef.current, path);
+    if (before === null || saving.current.has(before.instance)) return;
     const result = await bdt.readFile(path);
     if (!result.ok) {
       dispatch({ type: 'error', message: result.error.message });
       return;
     }
-    dispatch({ type: 'write-tab', path, file: result.value });
+    dispatch({ type: 'write-tab', before, file: result.value });
   }, []);
 
   const saveTab = useCallback(async (path: string, force = false): Promise<boolean> => {
     const tab = readyTabAt(tabsRef.current, path);
-    if (tab === null) return false;
-    let baseMtimeMs = tab.mtimeMs;
-    if (force) {
-      const read = await bdt.readFile(path);
-      if (!read.ok) {
-        dispatch({ type: 'error', message: read.error.message });
+    if (tab === null || saving.current.has(tab.instance)) return false;
+    if (!tab.dirty && !force) return true;
+    saving.current.add(tab.instance);
+    const current = (): ReadyTab | null => {
+      const open = readyTabAt(tabsRef.current, path);
+      return open?.instance === tab.instance ? open : null;
+    };
+    try {
+      let baseMtimeMs = tab.mtimeMs;
+      if (force) {
+        const read = await bdt.readFile(path);
+        if (current() === null) return false;
+        if (!read.ok) {
+          dispatch({ type: 'error', message: read.error.message });
+          return false;
+        }
+        baseMtimeMs = read.value.mtimeMs;
+      }
+      const result = await bdt.saveFile({ path, content: tab.buffer, baseMtimeMs });
+      const latest = current();
+      if (latest === null) return false;
+      if (!result.ok) {
+        if (result.error.code === ERROR_CODES.FILE_CONFLICT) {
+          dispatch({ type: 'external-tab', path });
+        }
+        dispatch({ type: 'error', message: result.error.message });
         return false;
       }
-      baseMtimeMs = read.value.mtimeMs;
-    }
-    const result = await bdt.saveFile({ path, content: tab.buffer, baseMtimeMs });
-    if (!result.ok) {
-      if (result.error.code === ERROR_CODES.FILE_CONFLICT) {
-        dispatch({ type: 'external-tab', path });
-      }
-      dispatch({ type: 'error', message: result.error.message });
+      dispatch({
+        type: 'write-tab',
+        before: tab,
+        saved: true,
+        file: {
+          path,
+          content: tab.buffer,
+          size: result.value.size,
+          mtimeMs: result.value.mtimeMs,
+        },
+      });
+      return latest.buffer === tab.buffer;
+    } catch (error) {
+      dispatch({ type: 'error', message: errorMessage(error) });
       return false;
+    } finally {
+      saving.current.delete(tab.instance);
     }
-    dispatch({
-      type: 'write-tab',
-      path,
-      file: {
-        path,
-        content: tab.buffer,
-        size: result.value.size,
-        mtimeMs: result.value.mtimeMs,
-      },
-    });
-    return true;
   }, []);
 
   const dismissError = useCallback((): void => {

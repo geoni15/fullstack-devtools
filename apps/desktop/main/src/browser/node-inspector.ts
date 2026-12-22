@@ -8,6 +8,7 @@ import type {
 } from '@bdt/protocol';
 import type { StaticRoute, StaticSqlSite } from '@bdt/routes-index';
 import type { Logger } from '../logger';
+import { isPathWithin } from '../fs/path-predicate';
 import { isLoopbackHost } from './endpoints';
 import {
   JSON_CAPTURE_DRAIN_EXPRESSION,
@@ -124,14 +125,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
-function isWithinRoot(root: string, target: string): boolean {
-  const relative = path.relative(root, target);
-  return (
-    relative === '' ||
-    (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
-  );
-}
-
 function uniqueBreakpoints(items: readonly InspectionBreakpoint[]): InspectionBreakpoint[] {
   const seen = new Set<string>();
   const result: InspectionBreakpoint[] = [];
@@ -158,6 +151,7 @@ export class NodeInspector {
   private readonly recent: InspectionExecution[] = [];
   private readonly recentSql: SqlObservation[] = [];
   private routes: StaticRoute[] = [];
+  private appliedRoutes: readonly StaticRoute[] | null = null;
   private runtime: InspectionRuntime = { status: 'off', port: null, message: null };
   private queue: Promise<void> = Promise.resolve();
   private sqlTimer: ReturnType<typeof setTimeout> | null = null;
@@ -179,6 +173,7 @@ export class NodeInspector {
   }
 
   async connect(port: number): Promise<void> {
+    if (this.disposed) return;
     this.generation += 1;
     const generation = this.generation;
     this.closeSocket();
@@ -201,8 +196,11 @@ export class NodeInspector {
       this.socket = socket;
       this.attachSocket(socket, generation);
       await this.send('Debugger.enable');
+      if (!this.isCurrent(generation)) return;
       await this.send('Runtime.enable').catch(() => undefined);
+      if (!this.isCurrent(generation)) return;
       await this.send('Debugger.setPauseOnExceptions', { state: 'none' }).catch(() => undefined);
+      if (!this.isCurrent(generation)) return;
       await this.send('Runtime.runIfWaitingForDebugger').catch(() => undefined);
       if (!this.isCurrent(generation)) return;
       this.connected = true;
@@ -226,6 +224,9 @@ export class NodeInspector {
   }
 
   async setRoutes(routes: readonly StaticRoute[]): Promise<void> {
+    if (this.disposed) return;
+    if (this.connected && routes === this.appliedRoutes) return this.queue;
+    this.appliedRoutes = this.connected ? routes : null;
     this.routes = routes.filter(
       (route) =>
         route.resolved &&
@@ -234,8 +235,12 @@ export class NodeInspector {
         !/\.(?:min|d)\.(?:js|ts)$/i.test(route.file),
     );
     if (!this.connected) return;
+    const generation = this.generation;
     this.queue = this.queue
-      .then(() => this.applyBreakpoints())
+      .then(async () => {
+        if (!this.isCurrent(generation) || routes !== this.appliedRoutes) return;
+        await this.applyBreakpoints(generation);
+      })
       .catch((error: unknown) => {
         this.options.log.warn('No se pudieron actualizar los puntos de parada', {
           message: error instanceof Error ? error.message : String(error),
@@ -575,15 +580,18 @@ export class NodeInspector {
     } else {
       return null;
     }
-    if (!isWithinRoot(root, absolute)) {
+    if (!isPathWithin(root, absolute)) {
       return null;
     }
     return path.relative(root, absolute).split(path.sep).join('/');
   }
 
-  private async applyBreakpoints(): Promise<void> {
-    await this.removeBreakpoints();
-    if (!this.connected) return;
+  private async applyBreakpoints(generation: number): Promise<void> {
+    const routes = this.routes;
+    const current = (): boolean =>
+      this.connected && this.isCurrent(generation) && routes === this.routes;
+    await this.removeBreakpoints(generation);
+    if (!current()) return;
 
     const root = this.options.getRootPath();
     if (root === null) {
@@ -653,12 +661,14 @@ export class NodeInspector {
     let located = 0;
     let failed = 0;
     for (const group of limited) {
+      if (!current()) return;
       try {
         const url = pathToFileURL(path.resolve(root, group.file)).href;
         const result = await this.send<{ breakpointId: string; locations?: unknown[] }>(
           'Debugger.setBreakpointByUrl',
           { url, lineNumber: group.line - 1, columnNumber: 0 },
         );
+        if (!this.isCurrent(generation) || !this.connected) return;
         this.breakpoints.set(result.breakpointId, group);
         if (Array.isArray(result.locations) && result.locations.length > 0) {
           located += 1;
@@ -673,6 +683,7 @@ export class NodeInspector {
       }
     }
 
+    if (!current()) return;
     const routeTotal = limited.filter((group) => group.routes.length > 0).length;
     const parts = [
       `Inspector de Node conectado · ${String(routeTotal)} ${routeTotal === 1 ? 'ruta marcada' : 'rutas marcadas'}`,
@@ -694,16 +705,18 @@ export class NodeInspector {
     this.setRuntime({ status: 'connected', port: this.port, message: parts.join(' · ') });
   }
 
-  private async removeBreakpoints(): Promise<void> {
+  private async removeBreakpoints(generation: number): Promise<void> {
     const ids = [...this.breakpoints.keys()];
     this.breakpoints.clear();
     if (!this.connected) return;
     for (const breakpointId of ids) {
+      if (!this.isCurrent(generation) || !this.connected) return;
       await this.send('Debugger.removeBreakpoint', { breakpointId }).catch(() => undefined);
     }
   }
 
   private async startSqlCapture(generation: number): Promise<void> {
+    if (!this.isCurrent(generation) || !this.connected) return;
     this.stopSqlPolling();
     try {
       const response = await this.send<EvaluateResult>('Runtime.evaluate', {
@@ -785,6 +798,7 @@ export class NodeInspector {
   }
 
   private async startJsonCapture(generation: number): Promise<void> {
+    if (!this.isCurrent(generation) || !this.connected) return;
     this.stopJsonPolling();
     try {
       const response = await this.send<EvaluateResult>('Runtime.evaluate', {
@@ -865,6 +879,7 @@ export class NodeInspector {
   }
 
   private closeSocket(): void {
+    this.appliedRoutes = null;
     this.stopSqlPolling();
     this.stopJsonPolling();
     const socket = this.socket;

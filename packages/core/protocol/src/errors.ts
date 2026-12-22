@@ -1,4 +1,4 @@
-import type { IpcError } from './model';
+import type { IpcError, IpcResult } from './model';
 
 export const ERROR_CODES = {
   PATH_INVALID: 'BDT_E_PATH_INVALID',
@@ -40,4 +40,28 @@ export function toIpcError(error: unknown): IpcError {
     code: ERROR_CODES.INTERNAL,
     message: 'Error interno del programa. Revisa el registro del proceso principal.',
   };
+}
+
+export function ipcUnauthorized<T>(): IpcResult<T> {
+  return {
+    ok: false,
+    error: {
+      code: ERROR_CODES.IPC_UNAUTHORIZED,
+      message: 'Petición IPC no autorizada.',
+    },
+  };
+}
+
+export function ipcInvalidPayload<T>(): IpcResult<T> {
+  return {
+    ok: false,
+    error: {
+      code: ERROR_CODES.IPC_INVALID_PAYLOAD,
+      message: 'Petición IPC inválida.',
+    },
+  };
+}
+
+export function ipcFailure<T>(error: unknown): IpcResult<T> {
+  return { ok: false, error: toIpcError(error) };
 }

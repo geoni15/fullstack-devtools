@@ -31,6 +31,7 @@ function snapshot(nodes: FlowNode[], edges: FlowEdge[] = []): FlowSnapshot {
     builtAt: 1,
     nodes,
     edges,
+    interactions: [],
     stats: {
       clicks: 0,
       files: nodes.filter((item) => item.type === 'file').length,

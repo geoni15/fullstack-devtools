@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { BdtError, ERROR_CODES } from '@bdt/protocol';
 import { createRootScope } from '../fs/root-guard';
+import { isPathWithin } from '../fs/path-predicate';
 
 const NODE_EXECUTABLE = /^node(?:\.exe)?$/i;
 const INSPECT_FLAG = /^--inspect/i;
@@ -50,14 +51,6 @@ function invalid(message: string): BdtError {
   return new BdtError(ERROR_CODES.BROWSER_CONFIG_INVALID, message);
 }
 
-function isWithinRoot(root: string, target: string): boolean {
-  const relative = path.relative(root, target);
-  return (
-    relative === '' ||
-    (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
-  );
-}
-
 function resolveProjectDirectory(
   cwdInput: string,
   rootPath: string,
@@ -88,8 +81,8 @@ function resolveProjectDirectory(
   return { scope, cwdPath };
 }
 
-export function tokenizeCommand(command: string): string[] {
-  if (command.includes('\0')) {
+export function tokenizeCommand(command: string, mode: 'strict' | 'lenient' = 'strict'): string[] {
+  if (mode === 'strict' && command.includes('\0')) {
     throw invalid('El comando para arrancar el backend no es válido.');
   }
   const tokens: string[] = [];
@@ -124,7 +117,7 @@ export function tokenizeCommand(command: string): string[] {
     started = true;
   }
 
-  if (quote !== null) {
+  if (mode === 'strict' && quote !== null) {
     throw invalid('El comando para arrancar el backend tiene comillas sin cerrar.');
   }
   if (started) {
@@ -145,7 +138,7 @@ function parseNodeEntry(
   const { scope, cwdPath } = resolveProjectDirectory(cwdInput, rootPath, label);
 
   const candidate = path.resolve(cwdPath, entry);
-  if (!isWithinRoot(scope.rootReal, candidate)) {
+  if (!isPathWithin(scope.rootReal, candidate)) {
     throw new BdtError(
       ERROR_CODES.PATH_ESCAPE,
       `El archivo de entrada del ${label} debe estar dentro de la carpeta del proyecto.`,

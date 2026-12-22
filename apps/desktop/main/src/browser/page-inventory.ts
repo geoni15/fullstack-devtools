@@ -4,6 +4,7 @@ import {
   type FlowInteractionEvent,
   type HandlerProfile,
 } from '@bdt/protocol';
+import { asRecord, cleanString } from '../guards';
 import { HANDLER_PROFILE_HELPER_SOURCE, parseHandlerProfile } from './handler-profile';
 
 const ELEMENT_KINDS: readonly FlowElementKind[] = [
@@ -55,6 +56,18 @@ export interface PageHandlerHint {
 
 export interface PageControl extends PageElementRef {
   handlers: PageHandlerHint[];
+}
+
+export interface PageTextNode {
+  nodeIndex: number;
+  startOffset: number;
+  endOffset: number;
+  text: string;
+}
+
+export interface PageTextSnapshot {
+  rawText: string;
+  textNodes: PageTextNode[];
 }
 
 /*
@@ -738,6 +751,49 @@ ${HANDLER_PROFILE_HELPER_SOURCE}
         visible: visibleOf(node),
       };
     };
+    /*
+     * Los offsets son UTF-16 reales de cada Text, igual que Range y las APIs DOM.
+     * No se derivan de jsonPath ni de una versión normalizada del texto.
+     */
+    const textNodeRecordsOf = (node) => {
+      if (!node) return [];
+      const records = [];
+      try {
+        const walker = document.createTreeWalker(node, 4);
+        let current = walker.nextNode();
+        let nodeIndex = 0;
+        while (current !== null) {
+          const text = typeof current.data === 'string' ? current.data : '';
+          records.push({
+            nodeIndex,
+            node: current,
+            startOffset: 0,
+            endOffset: text.length,
+            text,
+          });
+          nodeIndex += 1;
+          current = walker.nextNode();
+        }
+      } catch (error) {
+        void error;
+      }
+      return records;
+    };
+    const textSnapshotOf = (node) => {
+      const records = textNodeRecordsOf(node);
+      let rawText = '';
+      const textNodes = [];
+      for (const record of records) {
+        rawText += record.text;
+        textNodes.push({
+          nodeIndex: record.nodeIndex,
+          startOffset: record.startOffset,
+          endOffset: record.endOffset,
+          text: record.text,
+        });
+      }
+      return { rawText, textNodes };
+    };
     const isStructureNode = (node) =>
       Boolean(node) && node.nodeType === 1 && STRUCTURE_TAGS.has(tagOf(node));
     const isControlKey = (key) => CONTROL_KEYS.has(key);
@@ -753,6 +809,8 @@ ${HANDLER_PROFILE_HELPER_SOURCE}
       handlersOf,
       structureRefOf,
       assetRefOf,
+      textNodeRecordsOf,
+      textSnapshotOf,
       isStructureNode,
       isControlKey,
     };
@@ -888,18 +946,6 @@ ${PAGE_DOM_HELPERS_SOURCE}
 })()
 `;
 
-function record(value: unknown): Record<string, unknown> | null {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
-
-function text(value: unknown, max: number): string | null {
-  if (typeof value !== 'string') return null;
-  const clean = value.trim();
-  return clean === '' ? null : clean.slice(0, max);
-}
-
 function bool(value: unknown): boolean {
   return value === true;
 }
@@ -908,12 +954,48 @@ export function isFlowInteractionEvent(value: unknown): value is FlowInteraction
   return typeof value === 'string' && EVENT_NAMES.has(value);
 }
 
+export function parseTextSnapshot(value: unknown): PageTextSnapshot | null {
+  const raw = asRecord(value);
+  if (raw === null || typeof raw.rawText !== 'string' || !Array.isArray(raw.textNodes)) {
+    return null;
+  }
+  const textNodes: PageTextNode[] = [];
+  const seen = new Set<number>();
+  for (const item of raw.textNodes) {
+    const entry = asRecord(item);
+    if (entry === null || typeof entry.text !== 'string') return null;
+    const nodeIndex = entry.nodeIndex;
+    const startOffset = entry.startOffset;
+    const endOffset = entry.endOffset;
+    if (
+      typeof nodeIndex !== 'number' ||
+      !Number.isSafeInteger(nodeIndex) ||
+      nodeIndex < 0 ||
+      seen.has(nodeIndex) ||
+      startOffset !== 0 ||
+      typeof endOffset !== 'number' ||
+      !Number.isSafeInteger(endOffset) ||
+      endOffset !== entry.text.length
+    ) {
+      return null;
+    }
+    seen.add(nodeIndex);
+    textNodes.push({ nodeIndex, startOffset, endOffset, text: entry.text });
+  }
+  textNodes.sort((left, right) => left.nodeIndex - right.nodeIndex);
+  for (let index = 0; index < textNodes.length; index += 1) {
+    if (textNodes[index]?.nodeIndex !== index) return null;
+  }
+  if (textNodes.map((entry) => entry.text).join('') !== raw.rawText) return null;
+  return { rawText: raw.rawText, textNodes };
+}
+
 export function parseElementRef(value: unknown): PageElementRef | null {
-  const raw = record(value);
+  const raw = asRecord(value);
   if (raw === null) return null;
-  const key = text(raw.key, 40);
-  const selector = text(raw.selector, 1000);
-  const tag = text(raw.tag, 40);
+  const key = cleanString(raw.key, 40);
+  const selector = cleanString(raw.selector, 1000);
+  const tag = cleanString(raw.tag, 40);
   if (key === null || !/^[0-9a-f]{6,40}$/i.test(key)) return null;
   if (selector === null || tag === null) return null;
   const kind =
@@ -922,34 +1004,34 @@ export function parseElementRef(value: unknown): PageElementRef | null {
       : 'interactive';
   return {
     key,
-    pageUrl: text(raw.pageUrl, 1000) ?? '',
+    pageUrl: cleanString(raw.pageUrl, 1000) ?? '',
     selector,
     kind,
     tag: tag.toLowerCase(),
-    text: text(raw.text, 160),
-    role: text(raw.role, 64),
-    ariaLabel: text(raw.ariaLabel, 128),
-    inputType: text(raw.inputType, 32),
-    name: text(raw.name, 80),
-    href: text(raw.href, 500),
-    formAction: text(raw.formAction, 500),
-    formMethod: text(raw.formMethod, 16)?.toUpperCase() ?? null,
-    formKey: text(raw.formKey, 40),
-    formSelector: text(raw.formSelector, 1000),
+    text: cleanString(raw.text, 160),
+    role: cleanString(raw.role, 64),
+    ariaLabel: cleanString(raw.ariaLabel, 128),
+    inputType: cleanString(raw.inputType, 32),
+    name: cleanString(raw.name, 80),
+    href: cleanString(raw.href, 500),
+    formAction: cleanString(raw.formAction, 500),
+    formMethod: cleanString(raw.formMethod, 16)?.toUpperCase() ?? null,
+    formKey: cleanString(raw.formKey, 40),
+    formSelector: cleanString(raw.formSelector, 1000),
     disabled: bool(raw.disabled),
     visible: raw.visible !== false,
   };
 }
 
 function parseHandlerHint(value: unknown): PageHandlerHint | null {
-  const raw = record(value);
+  const raw = asRecord(value);
   if (raw === null) return null;
   if (!isFlowInteractionEvent(raw.event)) return null;
   const source = typeof raw.source === 'string' ? raw.source : '';
   if (!HANDLER_SOURCES.has(source)) return null;
   return {
     event: raw.event,
-    name: text(raw.name, 128),
+    name: cleanString(raw.name, 128),
     source,
     profile: parseHandlerProfile(raw.profile),
   };
@@ -961,7 +1043,7 @@ export function parseInventory(value: unknown): PageControl[] {
   for (const item of value) {
     const ref = parseElementRef(item);
     if (ref === null) continue;
-    const raw = record(item);
+    const raw = asRecord(item);
     const handlers: PageHandlerHint[] = [];
     const seen = new Set<string>();
     for (const entry of Array.isArray(raw?.handlers) ? raw.handlers : []) {

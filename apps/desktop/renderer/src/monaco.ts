@@ -1,3 +1,4 @@
+import { WORKBENCH_COLORS, type UiTheme } from '@bdt/protocol';
 import * as monaco from 'monaco-editor';
 import EditorWorker from 'monaco-editor/editor/editor.worker.js?worker';
 import CssWorker from 'monaco-editor/language/css/css.worker.js?worker';
@@ -28,33 +29,39 @@ globalScope.MonacoEnvironment = {
   },
 };
 
-monaco.editor.defineTheme('bdt-dark', {
-  base: 'vs-dark',
-  inherit: true,
-  rules: [
-    { token: 'comment', foreground: '6b7485' },
-    { token: 'string', foreground: 'a5c261' },
-    { token: 'keyword', foreground: '9db4ff' },
-    { token: 'number', foreground: 'd8a06a' },
-  ],
-  colors: {
-    'editor.background': '#0e1116',
-    'editor.foreground': '#d7dde7',
-    'editorLineNumber.foreground': '#4a5262',
-    'editorLineNumber.activeForeground': '#8a94a6',
-    'editor.selectionBackground': '#26406b',
-    'editor.inactiveSelectionBackground': '#1c2c47',
-    'editorCursor.foreground': '#58a6ff',
-    'editor.lineHighlightBackground': '#12161d',
-    'editorWidget.background': '#14181f',
-    'editorWidget.border': '#0e1116',
-    'editorSuggestWidget.selectedBackground': '#223149',
-    'scrollbarSlider.background': '#2a3140',
-    'scrollbarSlider.hoverBackground': '#39424f',
-    'scrollbarSlider.activeBackground': '#465062',
-    'editorOverviewRuler.border': '#0e1116',
-  },
-});
+for (const theme of ['light', 'dark'] as const) {
+  const colors = WORKBENCH_COLORS[theme];
+  monaco.editor.defineTheme(`bdt-${theme}`, {
+    base: theme === 'light' ? 'vs' : 'vs-dark',
+    inherit: true,
+    rules: [
+      { token: 'comment', foreground: colors['ink-3'].slice(1) },
+      { token: 'string', foreground: colors.green.slice(1) },
+      { token: 'keyword', foreground: colors.violet.slice(1) },
+      { token: 'number', foreground: colors.amber.slice(1) },
+    ],
+    colors: {
+      'editor.background': colors.bg,
+      'editor.foreground': colors.ink,
+      'editorLineNumber.foreground': colors['ink-3'],
+      'editorLineNumber.activeForeground': colors.ink,
+      'editor.selectionBackground': colors['blue-field'],
+      'editor.inactiveSelectionBackground': colors['surface-3'],
+      'editorCursor.foreground': colors.blue,
+      'editor.lineHighlightBackground': colors['surface-2'],
+      'editorWidget.background': colors.surface,
+      'editorWidget.border': colors.grid,
+      'editorSuggestWidget.selectedBackground': colors['blue-field'],
+      'scrollbarSlider.background': colors['surface-3'],
+      'scrollbarSlider.hoverBackground': colors['surface-4'],
+      'editorOverviewRuler.border': colors.bg,
+    },
+  });
+}
+
+export function setMonacoTheme(theme: UiTheme): void {
+  monaco.editor.setTheme(theme === 'light' ? 'bdt-light' : 'bdt-dark');
+}
 
 const EXTENSION_LANGUAGES: Record<string, string> = {
   ts: 'typescript',

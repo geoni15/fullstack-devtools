@@ -1,6 +1,7 @@
 import type { HandlerProfile } from '@bdt/protocol';
 
-export const HANDLER_PROFILE_HELPER_SOURCE = String.raw`
+export const HANDLER_PROFILE_HELPER_SOURCE = `
+  const profileFromSource = ${Function.prototype.toString.call(profileFromSource)};
   const profileOfHandler = (fn) => {
     let name = null;
     try {
@@ -15,67 +16,16 @@ export const HANDLER_PROFILE_HELPER_SOURCE = String.raw`
     } catch (error) {
       void error;
     }
-    const text = typeof source === 'string' ? source : '';
-    const trimmed = text.replace(/^\s+/, '');
     let ctor = '';
     try {
       ctor = fn.constructor && typeof fn.constructor.name === 'string' ? fn.constructor.name : '';
     } catch (error) {
       void error;
     }
-    const asyncFlag = ctor === 'AsyncFunction' || /^async\b/.test(trimmed);
-    const generator =
-      ctor === 'GeneratorFunction' ||
-      ctor === 'AsyncGeneratorFunction' ||
-      /^(?:async\s+)?function\s*\*/.test(trimmed);
-    const brace = trimmed.indexOf('{');
-    const arrowAt = trimmed.indexOf('=>');
-    const arrow =
-      arrowAt !== -1 &&
-      (brace === -1 || arrowAt < brace) &&
-      !/^(?:async\s+)?function\b/.test(trimmed);
-    const functionMatch = /^(?:async\s+)?function\s*\*?\s*[A-Za-z0-9_$]*\s*\(([^)]*)\)/.exec(trimmed);
-    const arrowParen = /^(?:async\s+)?\(([^)]*)\)\s*=>/.exec(trimmed);
-    const arrowBare = /^(?:async\s+)?([A-Za-z0-9_$]+)\s*=>/.exec(trimmed);
-    const methodMatch = /^(?:async\s+)?\*?\s*[A-Za-z0-9_$]+\s*\(([^)]*)\)\s*\{/.exec(trimmed);
-    const rawParams = functionMatch
-      ? functionMatch[1]
-      : arrowParen
-        ? arrowParen[1]
-        : arrowBare
-          ? arrowBare[1]
-          : methodMatch
-            ? methodMatch[1]
-            : null;
-    let params = null;
-    if (rawParams !== null && rawParams !== undefined) {
-      params = rawParams.trim();
-      if (params.length > 160) params = params.slice(0, 160) + '…';
-    }
-    let signature = null;
-    if (params !== null) {
-      const prefix = asyncFlag ? 'async ' : '';
-      if (arrow) {
-        signature = arrowBare !== null ? prefix + params + ' =>' : prefix + '(' + params + ') =>';
-      } else if (functionMatch !== null) {
-        signature = prefix + (generator ? 'function* ' : 'function ') + '(' + params + ')';
-      } else {
-        signature = prefix + '(' + params + ')';
-      }
-    }
-    const tryCatch = /\btry\s*\{/.test(text) && /\bcatch\s*(?:\(|\{)/.test(text);
     return {
       name: name,
       source: source,
-      profile: {
-        async: asyncFlag,
-        await: /(^|[^.\w$])await\b/.test(text),
-        generator: generator,
-        arrow: arrow,
-        tryCatch: tryCatch,
-        params: params,
-        signature: signature,
-      },
+      profile: profileFromSource(source, ctor),
     };
   };
 `;

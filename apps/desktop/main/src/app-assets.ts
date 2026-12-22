@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { APP_HOST } from './config';
+import { isPathWithin } from './fs/path-predicate';
 
 export const RENDERER_CSP = [
   "default-src 'none'",
@@ -36,14 +37,6 @@ export function mimeTypeFor(filePath: string): string {
   return MIME_TYPES[path.extname(filePath).toLowerCase()] ?? 'application/octet-stream';
 }
 
-function isWithinDirectory(directory: string, target: string): boolean {
-  const relative = path.relative(directory, target);
-  return (
-    relative === '' ||
-    (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
-  );
-}
-
 export function resolveRendererAsset(rendererDir: string, requestUrl: string): string | null {
   let url: URL;
   try {
@@ -67,7 +60,7 @@ export function resolveRendererAsset(rendererDir: string, requestUrl: string): s
 
   const relativePath = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
   const candidate = path.resolve(rendererDir, relativePath);
-  if (!isWithinDirectory(rendererDir, candidate)) {
+  if (!isPathWithin(rendererDir, candidate)) {
     return null;
   }
 

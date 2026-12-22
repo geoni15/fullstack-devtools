@@ -1,4 +1,4 @@
-import type { CapturedBody, CapturedRequest } from '@bdt/protocol';
+import type { CapturedBody, CapturedRequest, ProvenanceConfidence } from '@bdt/protocol';
 
 export interface JsonTextMatch {
   requestId: string;
@@ -11,8 +11,16 @@ export interface JsonTextMatch {
   approximate: boolean;
   basis: 'text' | 'data';
   bodyTruncated: boolean;
+  confidence?: ProvenanceConfidence;
   parent: string;
   parentTruncated: boolean;
+}
+
+export function jsonMatchConfidence(
+  match: Pick<JsonTextMatch, 'partial' | 'approximate' | 'basis' | 'confidence'>,
+): ProvenanceConfidence {
+  void match;
+  return 'heuristic';
 }
 
 export interface JsonDataHint {
@@ -267,6 +275,8 @@ function buildMatch(
     approximate: flags.approximate,
     basis: flags.basis,
     bodyTruncated: state.bodyTruncated,
+    confidence:
+      flags.basis === 'text' && !flags.partial && !flags.approximate ? 'direct' : 'heuristic',
     parent: container.text,
     parentTruncated: container.truncated,
   };
@@ -765,6 +775,7 @@ function chooseDataMatch(state: DataScanState): { match: JsonTextMatch; score: n
       approximate: true,
       basis: 'data',
       bodyTruncated: state.bodyTruncated,
+      confidence: 'heuristic',
       parent: container.text,
       parentTruncated: container.truncated,
     },

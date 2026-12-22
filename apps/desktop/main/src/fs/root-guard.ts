@@ -2,19 +2,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { BdtError, ERROR_CODES } from '@bdt/protocol';
 import { LIMITS } from '../config';
+import { isPathWithin } from './path-predicate';
 
 export interface RootScope {
   readonly rootReal: string;
   readonly rootName: string;
   resolve(relativePath: string): string;
-}
-
-function isWithinRoot(rootReal: string, target: string): boolean {
-  const relative = path.relative(rootReal, target);
-  return (
-    relative === '' ||
-    (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
-  );
 }
 
 function errnoCode(error: unknown): string | undefined {
@@ -100,7 +93,7 @@ export function createRootScope(rootAbsolutePath: string): RootScope {
     resolve(relativePath: string): string {
       assertSafeRelativePath(relativePath);
       const candidate = path.resolve(rootReal, relativePath);
-      if (!isWithinRoot(rootReal, candidate)) {
+      if (!isPathWithin(rootReal, candidate)) {
         throw new BdtError(
           ERROR_CODES.PATH_ESCAPE,
           'La ruta solicitada queda fuera de la carpeta del proyecto.',
@@ -121,7 +114,7 @@ export function createRootScope(rootAbsolutePath: string): RootScope {
         });
       }
 
-      if (!isWithinRoot(rootReal, realTarget)) {
+      if (!isPathWithin(rootReal, realTarget)) {
         throw new BdtError(
           ERROR_CODES.PATH_ESCAPE,
           'La ruta solicitada apunta fuera de la carpeta del proyecto mediante un enlace.',

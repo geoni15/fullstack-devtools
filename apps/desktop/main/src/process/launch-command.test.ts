@@ -66,6 +66,44 @@ describe('tokenizeCommand', () => {
       'BDT_E_BROWSER_CONFIG_INVALID',
     );
   });
+
+  it('mantiene paridad estricta y leniente con comillas, vacíos y espacios', () => {
+    const cases = [
+      {
+        command: `node "backend/mi servidor.js" 'backend/otro servidor.js'`,
+        tokens: ['node', 'backend/mi servidor.js', 'backend/otro servidor.js'],
+      },
+      {
+        command: `node "" '' ""`,
+        tokens: ['node', '', '', ''],
+      },
+      {
+        command: '  node\tbackend/server.js\n--port  3000  ',
+        tokens: ['node', 'backend/server.js', '--port', '3000'],
+      },
+    ];
+    for (const { command, tokens } of cases) {
+      expect(tokenizeCommand(command, 'strict')).toEqual(tokens);
+      expect(tokenizeCommand(command, 'lenient')).toEqual(tokens);
+    }
+  });
+
+  it('rechaza NUL en modo estricto y lo acepta en modo leniente', () => {
+    const command = 'node backend\0/server.js';
+    expect(codeOf(() => tokenizeCommand(command, 'strict'))).toBe('BDT_E_BROWSER_CONFIG_INVALID');
+    expect(tokenizeCommand(command, 'lenient')).toEqual(['node', 'backend\0/server.js']);
+  });
+
+  it('rechaza comillas sin cerrar en modo estricto y las acepta en modo leniente', () => {
+    const cases = [
+      { command: 'node "backend/server.js', tokens: ['node', 'backend/server.js'] },
+      { command: "node 'backend/server.js", tokens: ['node', 'backend/server.js'] },
+    ];
+    for (const { command, tokens } of cases) {
+      expect(codeOf(() => tokenizeCommand(command, 'strict'))).toBe('BDT_E_BROWSER_CONFIG_INVALID');
+      expect(tokenizeCommand(command, 'lenient')).toEqual(tokens);
+    }
+  });
 });
 
 describe('parseNodeLaunch', () => {

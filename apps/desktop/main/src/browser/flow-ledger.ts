@@ -20,6 +20,8 @@ import type {
   RequestOutcome,
 } from '@bdt/protocol';
 
+import { cloneInspectionSqlResult } from './sql-result';
+
 export interface FlowTraceHandler {
   event: 'click' | 'submit';
   name: string | null;
@@ -171,17 +173,7 @@ function projectQuery(query: InspectionSqlQuery): FlowTraceQuery {
     callObject: query.callObject,
     note: query.note,
     observedAt: query.observedAt,
-    result:
-      query.result === null
-        ? null
-        : {
-            columns: [...query.result.columns],
-            rows: query.result.rows.map((row) => [...row]),
-            rowCount: query.result.rowCount,
-            truncated: query.result.truncated,
-            observedAt: query.result.observedAt,
-            driver: query.result.driver,
-          },
+    result: cloneInspectionSqlResult(query.result),
   };
 }
 

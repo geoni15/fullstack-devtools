@@ -11,6 +11,7 @@ export interface FlowInteractionSummary {
 }
 
 export interface FlowInteractionOccurrence {
+  id: string;
   key: string;
   event: FlowInteractionEvent;
   at: number;
@@ -29,6 +30,7 @@ export class InteractionLedger {
   private readonly references = new Map<string, PageElementRef>();
   private readonly occurrences: FlowInteractionOccurrence[] = [];
   private readonly lastOccurrence = new Map<string, number>();
+  private occurrenceSequence = 0;
   private total = 0;
 
   record(
@@ -70,6 +72,7 @@ export class InteractionLedger {
     }
     this.lastOccurrence.set(id, this.occurrences.length);
     this.occurrences.push({
+      id: `interaction:${String(++this.occurrenceSequence)}`,
       key: ref.key,
       event,
       at: time,
@@ -106,6 +109,7 @@ export class InteractionLedger {
     this.references.clear();
     this.occurrences.length = 0;
     this.lastOccurrence.clear();
+    this.occurrenceSequence = 0;
     this.total = 0;
   }
 }

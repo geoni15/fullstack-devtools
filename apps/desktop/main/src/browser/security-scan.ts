@@ -729,8 +729,10 @@ export class SecurityScanner {
     pageUrl: string | null;
     requests: readonly CapturedRequest[];
   }): Promise<SecurityScanReport> {
+    const epoch = this.epoch;
     while (this.active !== null) {
       await this.active;
+      if (epoch !== this.epoch) return this.current();
     }
     const run = this.runScan(input);
     this.active = run;
@@ -751,8 +753,11 @@ export class SecurityScanner {
     this.report = { ...this.report, status: 'scanning', error: null };
     try {
       const html = await this.pageHtml(input.target);
-      const styleSources = await this.collectStyleSheets(input.target, html.fallbackSheets);
-      const scriptSources = await this.collectScripts(input.target);
+      if (epoch !== this.epoch) return this.current();
+      const styleSources = await this.collectStyleSheets(input.target, html.fallbackSheets, epoch);
+      if (epoch !== this.epoch) return this.current();
+      const scriptSources = await this.collectScripts(input.target, epoch);
+      if (epoch !== this.epoch) return this.current();
       const sources: ScanSource[] = [
         {
           kind: 'html',
@@ -835,16 +840,20 @@ export class SecurityScanner {
   private async collectStyleSheets(
     target: CdpDebugger,
     fallback: readonly { href: string | null; text: string | null }[],
+    epoch: number,
   ): Promise<ScanSource[]> {
     const sources: ScanSource[] = [];
     try {
       await target.sendCommand('CSS.disable').catch(() => undefined);
+      if (epoch !== this.epoch) return [];
       this.styleSheets.clear();
       await target.sendCommand('DOM.enable').catch(() => undefined);
+      if (epoch !== this.epoch) return [];
       await target.sendCommand('CSS.enable');
       await new Promise((resolve) => setTimeout(resolve, STYLE_WAIT_MS));
       const entries = [...this.styleSheets.entries()];
       for (const [styleSheetId, header] of entries) {
+        if (epoch !== this.epoch) return [];
         try {
           const response = (await target.sendCommand('CSS.getStyleSheetText', {
             styleSheetId,
@@ -888,12 +897,12 @@ export class SecurityScanner {
     return sources;
   }
 
-  private async collectScripts(target: CdpDebugger): Promise<ScanSource[]> {
+  private async collectScripts(target: CdpDebugger, epoch: number): Promise<ScanSource[]> {
     const entries = [...this.scripts.entries()];
     const sources: ScanSource[] = [];
     let cursor = 0;
     const worker = async (): Promise<void> => {
-      while (cursor < entries.length) {
+      while (epoch === this.epoch && cursor < entries.length) {
         const entry = entries[cursor];
         cursor += 1;
         if (entry === undefined) return;

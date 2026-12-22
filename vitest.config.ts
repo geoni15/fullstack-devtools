@@ -6,6 +6,7 @@ export default defineConfig({
       'packages/**/src/**/*.test.ts',
       'apps/desktop/main/src/**/*.test.ts',
       'apps/desktop/preload/src/**/*.test.ts',
+      'apps/desktop/renderer/src/**/*.test.ts',
     ],
     environment: 'node',
     restoreMocks: true,

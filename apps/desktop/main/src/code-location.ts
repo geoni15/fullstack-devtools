@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { CodeLocation, CodeLocationRequest } from '@bdt/protocol';
+import { isPathWithin } from './fs/path-predicate';
 
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '::1']);
 const URL_SCHEME = /^[a-z][a-z0-9+.-]*:\/\//i;
@@ -76,12 +77,7 @@ export function normalizeCodeLocation(
     ? path.resolve(candidate)
     : path.resolve(root, candidate);
   const relative = path.relative(root, absolute);
-  if (
-    relative === '' ||
-    relative === '..' ||
-    relative.startsWith(`..${path.sep}`) ||
-    path.isAbsolute(relative)
-  ) {
+  if (!isPathWithin(root, absolute, { includeRoot: false })) {
     return null;
   }
 

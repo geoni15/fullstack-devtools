@@ -1,3 +1,6 @@
+import type { ProvenanceConfidence, ProvenanceValue } from '@bdt/protocol';
+import { asRecord, cleanString } from '../guards';
+
 export interface RuntimeFrame {
   functionName: string | null;
   url: string;
@@ -32,6 +35,7 @@ export interface RuntimeRenderInfo {
   column: number | null;
   origin: RuntimeRenderOrigin;
   code: string | null;
+  confidence: ProvenanceConfidence;
 }
 
 export type RuntimeDataKind = 'number' | 'text' | 'object';
@@ -44,6 +48,7 @@ export interface RuntimeDataInfo {
   kind: RuntimeDataKind;
   jsonPath: string;
   requestKey: string;
+  confidence: ProvenanceConfidence;
 }
 
 export interface RuntimeProvenance {
@@ -1116,6 +1121,7 @@ export const RUNTIME_NETWORK_SOURCE = String.raw`
                 column: fiberSource.column,
                 origin: fiberSource.origin,
                 code: null,
+                confidence: fiberSource.origin === 'jsx' && typeof fiberSource.line === 'number' ? 'direct' : 'heuristic',
               });
             }
           }
@@ -1236,6 +1242,7 @@ export const RUNTIME_NETWORK_SOURCE = String.raw`
           column: renderSource.column,
           origin: renderSource.origin,
           code: null,
+          confidence: renderSource.origin === 'jsx' && typeof renderSource.line === 'number' ? 'direct' : 'heuristic',
         };
       } else if (vueRender !== null) {
         result.render = {
@@ -1245,6 +1252,7 @@ export const RUNTIME_NETWORK_SOURCE = String.raw`
           column: null,
           origin: 'file',
           code: null,
+          confidence: 'heuristic',
         };
       }
 
@@ -1316,6 +1324,7 @@ export const RUNTIME_NETWORK_SOURCE = String.raw`
               kind: match.kind,
               jsonPath: __bdtClip(jsonPath, 500),
               requestKey: requestKey,
+              confidence: 'heuristic',
             });
           }
         }
@@ -1332,6 +1341,7 @@ export const RUNTIME_NETWORK_SOURCE = String.raw`
           kind: 'object',
           jsonPath: __bdtClip(candidate.tag.jsonPath, 500),
           requestKey: requestKey,
+          confidence: 'heuristic',
         });
         result.note =
           'La respuesta está enlazada por identidad, pero el texto no coincide con un campo visible.';
@@ -1368,18 +1378,6 @@ function () {
   }
 }
 `;
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
-
-function cleanString(value: unknown, max: number): string | null {
-  if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  return trimmed === '' ? null : trimmed.slice(0, max);
-}
 
 function cleanHttpUrl(value: unknown): string | null {
   const raw = cleanString(value, 2048);
@@ -1479,13 +1477,19 @@ function parseRuntimeRender(value: unknown): RuntimeRenderInfo | null {
   const file = cleanFile(record.file);
   if (component === null && file === null) return null;
   const origin = record.origin === 'stack' ? 'stack' : record.origin === 'file' ? 'file' : 'jsx';
+  const line = finiteInt(record.line, 1);
+  const confidence: ProvenanceConfidence =
+    record.confidence !== 'heuristic' && origin === 'jsx' && file !== null && line !== null
+      ? 'direct'
+      : 'heuristic';
   return {
     component,
     file,
-    line: finiteInt(record.line, 1),
+    line,
     column: finiteInt(record.column, 1),
     origin,
     code: cleanString(record.code, 500),
+    confidence,
   };
 }
 
@@ -1512,6 +1516,9 @@ function parseRuntimeData(value: unknown): RuntimeDataInfo | null {
     kind,
     jsonPath,
     requestKey,
+    // La coincidencia de contenido asocia un Text a un campo, pero no demuestra
+    // el sitio JSX que lo emitió. Incluso una igualdad exacta sigue siendo heurística.
+    confidence: 'heuristic',
   };
 }
 
@@ -1576,4 +1583,36 @@ export function parseRuntimeProvenance(value: unknown): RuntimeProvenance | null
     requests,
     note: cleanString(record.note, 300),
   };
+}
+
+/*
+ * requestKey conserva la clave del RuntimeRequestInfo. El controller puede
+ * resolverla contra su búfer y sustituirla por el requestId de CDP antes de
+ * enviar el DTO a la página; esta función no inventa esa asociación.
+ */
+export function buildProvenanceValues(result: RuntimeProvenance): ProvenanceValue[] {
+  const values: ProvenanceValue[] = [];
+  const seen = new Set<string>();
+  for (const entry of result.data) {
+    if (entry.value === '' || entry.kind === 'object') continue;
+    const key = `${entry.requestKey}\u0000${entry.jsonPath}\u0000${entry.value}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const notes = [
+      entry.confidence === 'direct'
+        ? 'Identidad del objeto JSON'
+        : 'Asociación por contenido',
+    ];
+    if (result.note !== null) notes.push(result.note);
+    values.push({
+      value: entry.value,
+      kind: 'json',
+      label: 'JSON',
+      confidence: entry.confidence,
+      requestKey: entry.requestKey,
+      jsonPath: entry.jsonPath,
+      note: notes.join(' · '),
+    });
+  }
+  return values;
 }

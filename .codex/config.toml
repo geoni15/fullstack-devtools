@@ -1,0 +1,4 @@
+[mcp_servers.fullstack_devtools]
+command = "node"
+args = ["apps/desktop/dist/main/mcp.js"]
+tool_timeout_sec = 55

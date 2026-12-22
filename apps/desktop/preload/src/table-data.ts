@@ -208,15 +208,26 @@ function columnKey(tableId: string, name: string): string {
   return `${tableId}::${name.toLowerCase()}`;
 }
 
+interface QueryTable {
+  id: string;
+  read: boolean;
+  write: boolean;
+}
+
+interface QueryTableCollection {
+  tables: QueryTable[];
+  read: boolean;
+  write: boolean;
+}
+
 function resolveColumnTable(
   column: InspectionSqlColumn,
-  queryTables: Array<{ id: string; read: boolean; write: boolean }>,
+  queryTables: QueryTable[],
+  tableByName: Map<string, QueryTable>,
 ): string | null {
   const name = column.table?.toLowerCase() ?? null;
   if (name !== null) {
-    const match = queryTables.find(
-      (table) => table.id.split(':').slice(1).join(':').toLowerCase() === name,
-    );
+    const match = tableByName.get(name);
     if (match !== undefined) return match.id;
   }
   if (queryTables.length === 1) return queryTables[0]?.id ?? null;
@@ -262,12 +273,24 @@ function sampleTime(at: number): string {
   return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
 }
 
-function queryColumnUsages(query: TableQueryData, key: string): string[] {
-  const present = new Set<string>();
+function queryColumnUsageMap(query: TableQueryData): Map<string, string[]> {
+  const present = new Map<string, Set<string>>();
   for (const column of query.columns) {
-    if (column.key === key) present.add(column.usage);
+    let usages = present.get(column.key);
+    if (usages === undefined) {
+      usages = new Set<string>();
+      present.set(column.key, usages);
+    }
+    usages.add(column.usage);
   }
-  return USAGE_ORDER.filter((usage) => present.has(usage));
+  const indexed = new Map<string, string[]>();
+  for (const [key, usages] of present) {
+    indexed.set(
+      key,
+      USAGE_ORDER.filter((usage) => usages.has(usage)),
+    );
+  }
+  return indexed;
 }
 
 function operationUsage(query: TableQueryData): string | null {
@@ -303,11 +326,13 @@ function buildTableGrid(table: FlowTableData): TableGridPlan {
     width: 0,
     x: 0,
   }));
+  const lowerNames = plans.map((plan) => plan.name.toLowerCase());
   const byName = new Map<string, number>();
-  plans.forEach((plan, index) => byName.set(plan.name.toLowerCase(), index));
+  lowerNames.forEach((lower, index) => byName.set(lower, index));
   const longest = plans.map((plan) => plan.name.length);
 
   const rows: TableGridRowPlan[] = [];
+  let maxCellTags = 0;
   for (const sample of table.samples) {
     const positions = new Map<string, number>();
     sample.result.columns.forEach((name, index) => positions.set(name.toLowerCase(), index));
@@ -316,13 +341,24 @@ function buildTableGrid(table: FlowTableData): TableGridPlan {
       if (byName.has(lower)) continue;
       byName.set(lower, plans.length);
       plans.push({ key: null, name, tags: ['resultado'], width: 0, x: 0 });
+      lowerNames.push(lower);
       longest.push(name.length);
     }
     const operation = operationUsage(sample.query);
+    const operationTags = operation === null ? [] : [operation];
     const tableHasColumns = sample.query.columns.some((column) => column.tableId === table.id);
+    const usages = queryColumnUsageMap(sample.query);
+    const templates = plans.map((plan, planIndex) => {
+      const position = positions.get(lowerNames[planIndex] ?? '');
+      const tags =
+        position === undefined || plan.key === null || !tableHasColumns
+          ? operationTags
+          : (usages.get(plan.key) ?? []);
+      return { position, tags, heat: cellHeat(tags) };
+    });
     for (const row of sample.result.rows) {
-      const cells: TableGridCellPlan[] = plans.map((plan, planIndex) => {
-        const position = positions.get(plan.name.toLowerCase());
+      const cells: TableGridCellPlan[] = templates.map((template, planIndex) => {
+        const { position, heat } = template;
         if (position === undefined) return { text: '·', kind: 'absent', tags: [], heat: null };
         const value = row[position] ?? null;
         const text = cellText(value).replace(/\s+/g, ' ');
@@ -330,17 +366,13 @@ function buildTableGrid(table: FlowTableData): TableGridPlan {
           longest[planIndex] ?? 0,
           Math.min(GRID_SAMPLE_CHARS, text.length),
         );
-        const tags =
-          plan.key === null || !tableHasColumns
-            ? operation === null
-              ? []
-              : [operation]
-            : queryColumnUsages(sample.query, plan.key);
+        const tags = [...template.tags];
+        maxCellTags = Math.max(maxCellTags, tags.length);
         return {
           text,
           kind: value === null ? 'null' : 'value',
           tags,
-          heat: cellHeat(tags),
+          heat,
         };
       });
       rows.push({ cells, query: sample.query });
@@ -358,10 +390,6 @@ function buildTableGrid(table: FlowTableData): TableGridPlan {
   }
   const maxTags = plans.reduce((max, plan) => Math.max(max, plan.tags.length), 0);
   const headerHeight = GRID_NAME_LINE + maxTags * GRID_TAG_LINE + GRID_HEAD_PAD;
-  const maxCellTags = rows.reduce(
-    (max, row) => Math.max(max, ...row.cells.map((cell) => cell.tags.length)),
-    0,
-  );
   const rowHeight =
     maxCellTags === 0 ? GRID_ROW : GRID_NAME_LINE + maxCellTags * GRID_TAG_LINE + GRID_HEAD_PAD;
   return {
@@ -397,7 +425,21 @@ function buildNotes(table: FlowTableData): string[] {
   return notes;
 }
 
-export function buildTableIndex(snapshot: FlowSnapshot, kind: TableKind = 'all'): TableIndex {
+interface SnapshotIndex {
+  nodeById: Map<string, FlowNode>;
+  incoming: Map<string, FlowEdge[]>;
+  outgoing: Map<string, FlowEdge[]>;
+  tableNodeByName: Map<string, FlowNode>;
+}
+
+interface TableBuildState {
+  byId: Map<string, FlowTableData>;
+  columnsByKey: Map<string, TableColumnData>;
+  queryIdsByTable: Map<string, Set<string>>;
+  columnKeysByTable: Map<string, Set<string>>;
+}
+
+function indexSnapshot(snapshot: FlowSnapshot): SnapshotIndex {
   const nodeById = new Map<string, FlowNode>();
   const incoming = new Map<string, FlowEdge[]>();
   const outgoing = new Map<string, FlowEdge[]>();
@@ -412,165 +454,225 @@ export function buildTableIndex(snapshot: FlowSnapshot, kind: TableKind = 'all')
     pushToMap(incoming, edge.to, edge);
     pushToMap(outgoing, edge.from, edge);
   }
+  return { nodeById, incoming, outgoing, tableNodeByName };
+}
 
-  const columnsByKey = new Map<string, TableColumnData>();
-  const byId = new Map<string, FlowTableData>();
+function addQueryTable(
+  tables: Map<string, QueryTable>,
+  id: string,
+  read: boolean,
+  write: boolean,
+): void {
+  const existing = tables.get(id);
+  if (existing === undefined) {
+    tables.set(id, { id, read, write });
+  } else {
+    existing.read = existing.read || read;
+    existing.write = existing.write || write;
+  }
+}
 
-  const ensureTable = (node: FlowNode): FlowTableData => {
-    let table = byId.get(node.id);
-    if (table === undefined) {
-      table = {
-        id: node.id,
-        node,
-        name: node.title,
-        databaseId: null,
-        databaseTitle: null,
+function collectQueryTables(
+  node: FlowNode,
+  tableNodeByName: Map<string, FlowNode>,
+  kind: TableKind,
+): QueryTableCollection | null {
+  if (node.type !== 'query') return null;
+  if (kind === 'read' && (node.tablesRead ?? []).length === 0) return null;
+  if (kind === 'write' && (node.tablesWritten ?? []).length === 0) return null;
+  const tables = new Map<string, QueryTable>();
+  for (const name of node.tablesRead ?? []) {
+    const tableNode = tableNodeByName.get(name.toLowerCase());
+    if (tableNode !== undefined) addQueryTable(tables, tableNode.id, true, false);
+  }
+  for (const name of node.tablesWritten ?? []) {
+    const tableNode = tableNodeByName.get(name.toLowerCase());
+    if (tableNode !== undefined) addQueryTable(tables, tableNode.id, false, true);
+  }
+  if (tables.size === 0) return null;
+  const queryTables = [...tables.values()];
+  return {
+    tables: queryTables,
+    read: queryTables.some((table) => table.read),
+    write: queryTables.some((table) => table.write),
+  };
+}
+
+function attachQueryColumns(queryNode: FlowNode, queryTables: QueryTable[]): AttachedColumn[] {
+  const tableByName = new Map<string, QueryTable>();
+  for (const table of queryTables) {
+    const name = table.id.split(':').slice(1).join(':').toLowerCase();
+    if (!tableByName.has(name)) tableByName.set(name, table);
+  }
+  const attached: AttachedColumn[] = [];
+  for (const column of queryNode.columns ?? []) {
+    const tableId = resolveColumnTable(column, queryTables, tableByName);
+    if (tableId === null) continue;
+    attached.push({
+      tableId,
+      key: columnKey(tableId, column.name),
+      name: column.name,
+      usage: column.usage,
+    });
+  }
+  return attached;
+}
+
+function queryDatabase(
+  queryNode: FlowNode,
+  outgoing: Map<string, FlowEdge[]>,
+  nodeById: Map<string, FlowNode>,
+): FlowNode | null {
+  for (const edge of outgoing.get(queryNode.id) ?? []) {
+    if (edge.type !== 'USES') continue;
+    const candidate = nodeById.get(edge.to);
+    if (candidate !== undefined && candidate.type === 'database') return candidate;
+  }
+  return null;
+}
+
+function ensureTable(byId: Map<string, FlowTableData>, node: FlowNode): FlowTableData {
+  let table = byId.get(node.id);
+  if (table === undefined) {
+    table = {
+      id: node.id,
+      node,
+      name: node.title,
+      databaseId: null,
+      databaseTitle: null,
+      columns: [],
+      selectStar: false,
+      unknownColumns: false,
+      queries: [],
+      samples: [],
+      read: false,
+      write: false,
+      runtime: false,
+      search: '',
+      grid: {
         columns: [],
-        selectStar: false,
-        unknownColumns: false,
-        queries: [],
-        samples: [],
-        read: false,
-        write: false,
-        runtime: false,
-        search: '',
-        grid: {
-          columns: [],
-          rows: [],
-          width: 0,
-          headerHeight: 0,
-          rowHeight: GRID_ROW,
-          height: 0,
-        },
-        notes: [],
-      };
-      byId.set(node.id, table);
+        rows: [],
+        width: 0,
+        headerHeight: 0,
+        rowHeight: GRID_ROW,
+        height: 0,
+      },
+      notes: [],
+    };
+    byId.set(node.id, table);
+  }
+  return table;
+}
+
+function attachColumnsToTable(
+  state: TableBuildState,
+  table: FlowTableData,
+  attached: AttachedColumn[],
+  queryNode: FlowNode,
+  runtime: boolean,
+): void {
+  const known = state.columnKeysByTable.get(table.id) ?? new Set<string>();
+  for (const column of attached) {
+    if (column.tableId !== table.id) continue;
+    const key = addUsageToColumn(
+      state.columnsByKey,
+      table.id,
+      column.name,
+      column.usage,
+      queryNode.id,
+      runtime,
+    );
+    if (known.has(key)) continue;
+    const indexed = state.columnsByKey.get(key);
+    if (indexed !== undefined) {
+      table.columns.push(indexed);
+      known.add(key);
     }
-    return table;
+  }
+  state.columnKeysByTable.set(table.id, known);
+}
+
+function indexQuery(
+  queryNode: FlowNode,
+  collection: QueryTableCollection,
+  graph: SnapshotIndex,
+  state: TableBuildState,
+): void {
+  const runtime = queryNode.evidence.includes('RUNTIME');
+  const databaseNode = queryDatabase(queryNode, graph.outgoing, graph.nodeById);
+  const attached = attachQueryColumns(queryNode, collection.tables);
+  const queryData: TableQueryData = {
+    node: queryNode,
+    read: collection.read,
+    write: collection.write,
+    runtime,
+    columns: attached,
+    functionNode: queryFunction(queryNode, graph.incoming, graph.nodeById),
   };
 
-  for (const queryNode of snapshot.nodes) {
-    if (queryNode.type !== 'query') continue;
-    if (kind === 'read' && (queryNode.tablesRead ?? []).length === 0) continue;
-    if (kind === 'write' && (queryNode.tablesWritten ?? []).length === 0) continue;
-    const tables = new Map<string, { id: string; read: boolean; write: boolean }>();
-    for (const name of queryNode.tablesRead ?? []) {
-      const node = tableNodeByName.get(name.toLowerCase());
-      if (node === undefined) continue;
-      const existing = tables.get(node.id);
-      if (existing === undefined) {
-        tables.set(node.id, { id: node.id, read: true, write: false });
-      } else {
-        existing.read = true;
-      }
+  for (const tableEntry of collection.tables) {
+    const tableNode = graph.nodeById.get(tableEntry.id);
+    if (tableNode === undefined) continue;
+    const table = ensureTable(state.byId, tableNode);
+    const queryIds = state.queryIdsByTable.get(table.id) ?? new Set<string>();
+    if (!queryIds.has(queryNode.id)) {
+      table.queries.push(queryData);
+      queryIds.add(queryNode.id);
     }
-    for (const name of queryNode.tablesWritten ?? []) {
-      const node = tableNodeByName.get(name.toLowerCase());
-      if (node === undefined) continue;
-      const existing = tables.get(node.id);
-      if (existing === undefined) {
-        tables.set(node.id, { id: node.id, read: false, write: true });
-      } else {
-        existing.write = true;
-      }
+    state.queryIdsByTable.set(table.id, queryIds);
+    table.runtime = table.runtime || runtime;
+    table.read = table.read || tableEntry.read;
+    table.write = table.write || tableEntry.write;
+    if (databaseNode !== null) {
+      table.databaseTitle =
+        databaseNode.subtitle === null || databaseNode.subtitle === ''
+          ? databaseNode.title
+          : `${databaseNode.title} · ${databaseNode.subtitle}`;
+      table.databaseId = databaseNode.id;
     }
-    if (tables.size === 0) continue;
-
-    const queryTables = [...tables.values()];
-    const runtime = queryNode.evidence.includes('RUNTIME');
-    const databaseNode = (outgoing.get(queryNode.id) ?? [])
-      .filter((edge) => edge.type === 'USES')
-      .map((edge) => nodeById.get(edge.to))
-      .find(
-        (candidate): candidate is FlowNode =>
-          candidate !== undefined && candidate.type === 'database',
-      );
-
-    const attached: AttachedColumn[] = [];
-    for (const column of queryNode.columns ?? []) {
-      const tableId = resolveColumnTable(column, queryTables);
-      if (tableId === null) continue;
-      attached.push({
-        tableId,
-        key: columnKey(tableId, column.name),
-        name: column.name,
-        usage: column.usage,
-      });
-    }
-
-    const queryData: TableQueryData = {
-      node: queryNode,
-      read: queryTables.some((table) => table.read),
-      write: queryTables.some((table) => table.write),
-      runtime,
-      columns: attached,
-      functionNode: queryFunction(queryNode, incoming, nodeById),
-    };
-
-    for (const tableEntry of queryTables) {
-      const tableNode = nodeById.get(tableEntry.id);
-      if (tableNode === undefined) continue;
-      const table = ensureTable(tableNode);
-      if (!table.queries.some((query) => query.node.id === queryNode.id)) {
-        table.queries.push(queryData);
-      }
-      table.runtime = table.runtime || runtime;
-      table.read = table.read || tableEntry.read;
-      table.write = table.write || tableEntry.write;
-      if (databaseNode !== undefined) {
-        table.databaseTitle =
-          databaseNode.subtitle === null || databaseNode.subtitle === ''
-            ? databaseNode.title
-            : `${databaseNode.title} · ${databaseNode.subtitle}`;
-        table.databaseId = databaseNode.id;
-      }
-      for (const column of attached) {
-        if (column.tableId !== table.id) continue;
-        const key = addUsageToColumn(
-          columnsByKey,
-          table.id,
-          column.name,
-          column.usage,
-          queryNode.id,
-          runtime,
-        );
-        if (!table.columns.some((entry) => entry.key === key)) {
-          table.columns.push(columnsByKey.get(key) as TableColumnData);
-        }
-      }
-      if (queryNode.selectStar === true) table.selectStar = true;
-      if (attached.length === 0 && queryNode.selectStar !== true) table.unknownColumns = true;
-    }
+    attachColumnsToTable(state, table, attached, queryNode, runtime);
+    if (queryNode.selectStar === true) table.selectStar = true;
+    if (attached.length === 0 && queryNode.selectStar !== true) table.unknownColumns = true;
   }
+}
 
-  for (const table of byId.values()) {
-    const seen = new Set<string>();
-    const samples: TableSample[] = [];
-    for (const query of table.queries) {
-      const result = query.node.result;
-      if (result === null || result === undefined || seen.has(query.node.id)) continue;
-      seen.add(query.node.id);
-      samples.push({ query, result });
-    }
-    samples.sort((left, right) => left.result.observedAt - right.result.observedAt);
-    table.samples = samples;
-    table.grid = buildTableGrid(table);
-    table.notes = buildNotes(table);
-    const parts = [
-      table.name,
-      table.databaseTitle,
-      ...table.columns.map((column) => column.name),
-      ...table.columns.flatMap((column) =>
-        [...column.usages].map((usage) => USAGE_LABEL[usage] ?? usage),
-      ),
-      ...table.queries.map((query) => query.node.sql ?? ''),
-    ];
-    table.search = parts
-      .filter((part): part is string => part !== null && part !== '')
-      .join(' ')
-      .toLowerCase();
+function collectTableSamples(table: FlowTableData): TableSample[] {
+  const seen = new Set<string>();
+  const samples: TableSample[] = [];
+  for (const query of table.queries) {
+    const result = query.node.result;
+    if (result === null || result === undefined || seen.has(query.node.id)) continue;
+    seen.add(query.node.id);
+    samples.push({ query, result });
   }
+  samples.sort((left, right) => left.result.observedAt - right.result.observedAt);
+  return samples;
+}
 
+function buildTableSearch(table: FlowTableData): string {
+  const parts = [
+    table.name,
+    table.databaseTitle,
+    ...table.columns.map((column) => column.name),
+    ...table.columns.flatMap((column) =>
+      [...column.usages].map((usage) => USAGE_LABEL[usage] ?? usage),
+    ),
+    ...table.queries.map((query) => query.node.sql ?? ''),
+  ];
+  return parts
+    .filter((part): part is string => part !== null && part !== '')
+    .join(' ')
+    .toLowerCase();
+}
+
+function finalizeTable(table: FlowTableData): void {
+  table.samples = collectTableSamples(table);
+  table.grid = buildTableGrid(table);
+  table.notes = buildNotes(table);
+  table.search = buildTableSearch(table);
+}
+
+function createTableIndex(byId: Map<string, FlowTableData>): TableIndex {
   const heightOf = (nodeId: string): number | null => {
     const table = byId.get(nodeId);
     if (table === undefined) return null;
@@ -610,4 +712,21 @@ export function buildTableIndex(snapshot: FlowSnapshot, kind: TableKind = 'all')
       return table.grid.rows[rowIndex]?.query ?? null;
     },
   };
+}
+
+export function buildTableIndex(snapshot: FlowSnapshot, kind: TableKind = 'all'): TableIndex {
+  const graph = indexSnapshot(snapshot);
+  const state: TableBuildState = {
+    byId: new Map(),
+    columnsByKey: new Map(),
+    queryIdsByTable: new Map(),
+    columnKeysByTable: new Map(),
+  };
+  for (const node of snapshot.nodes) {
+    const collection = collectQueryTables(node, graph.tableNodeByName, kind);
+    if (collection === null) continue;
+    indexQuery(node, collection, graph, state);
+  }
+  for (const table of state.byId.values()) finalizeTable(table);
+  return createTableIndex(state.byId);
 }

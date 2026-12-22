@@ -125,8 +125,8 @@ export class LaunchSettingsStore {
       this.log.info('Configuración de arranque guardada', {
         key: workspaceId,
         file: this.filePath(),
-        frontend: sanitized.frontendCommand,
-        backend: sanitized.backendCommand,
+        frontend: sanitized.frontendCommand !== '',
+        backend: sanitized.backendCommand !== '',
       });
     }, 'la configuración de arranque');
   }

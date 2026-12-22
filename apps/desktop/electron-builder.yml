@@ -3,7 +3,14 @@ productName: Backend DevTools Desktop
 directories:
   output: ../../release
 files:
-  - dist/**/*
+  - dist/main/main.js
+  - dist/main/mcp.js
+  - dist/main/grammars/*.wasm
+  - dist/preload/preload.cjs
+  - dist/preload/browser-chrome.cjs
+  - dist/preload/inspection-panel.cjs
+  - dist/preload/unified.cjs
+  - dist/renderer/**/*
   - package.json
 asar: true
 npmRebuild: false

@@ -24,6 +24,14 @@ await build({
 
 await build({
   ...commonOptions,
+  entryPoints: [path.join(appDir, 'main', 'src', 'mcp', 'server.ts')],
+  outfile: path.join(appDir, 'dist', 'main', 'mcp.js'),
+  format: 'esm',
+  banner: { js: "import { createRequire as createNodeRequire } from 'node:module'; const require = createNodeRequire(import.meta.url);" },
+});
+
+await build({
+  ...commonOptions,
   entryPoints: [path.join(appDir, 'preload', 'src', 'preload.ts')],
   outfile: path.join(appDir, 'dist', 'preload', 'preload.cjs'),
   format: 'cjs',

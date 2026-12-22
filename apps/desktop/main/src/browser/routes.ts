@@ -8,6 +8,7 @@ import {
   type StaticRoute,
 } from '@bdt/routes-index';
 import { isIgnoredName } from '../config';
+import { toPosixPath } from '../fs/posix';
 import type { Logger } from '../logger';
 
 const CACHE_TTL_MS = 60_000;
@@ -15,6 +16,10 @@ const ROUTE_HINTS =
   /\.(?:get|post|put|patch|delete|options|head|all|route|api_route)\(|@[\w.]*\.(?:get|post|put|patch|delete|route|api_route)\(|APIRouter|Blueprint/i;
 const SOURCE_EXTENSIONS = /\.(?:js|mjs|cjs|jsx|ts|mts|cts|tsx|py|prisma)$/i;
 const PARSE_EXTENSIONS = /\.(?:js|mjs|cjs|jsx|ts|mts|cts|tsx|py)$/i;
+
+export function isRouteSource(name: string): boolean {
+  return SOURCE_EXTENSIONS.test(name) && !/\.(?:min|d)\.(?:js|ts)$/i.test(name);
+}
 
 const grammarDir = fileURLToPath(new URL('./grammars/', import.meta.url));
 
@@ -41,6 +46,7 @@ export class BackendRouteIndex {
   private state: BuildState | null = null;
   private building: Promise<void> | null = null;
   private parserReady = false;
+  private revision = 0;
 
   constructor(
     private readonly getWorkspaceRoot: () => string | null,
@@ -48,6 +54,7 @@ export class BackendRouteIndex {
   ) {}
 
   invalidate(): void {
+    this.revision += 1;
     this.state = null;
   }
 
@@ -79,28 +86,31 @@ export class BackendRouteIndex {
     ) {
       return;
     }
-    if (this.building !== null) {
+    const revision = this.revision;
+    while (this.building !== null) {
       await this.building;
-      if (this.state !== null && this.state.root === root) {
-        return;
-      }
+      if (revision !== this.revision || this.getWorkspaceRoot() !== root) return;
+      if (this.state?.root === root) return;
     }
-    this.building = this.build(root).finally(() => {
+    this.building = this.build(root, revision).finally(() => {
       this.building = null;
     });
     await this.building;
   }
 
-  private async build(root: string): Promise<void> {
+  private async build(root: string, revision: number): Promise<void> {
+    const current = (): boolean => revision === this.revision && root === this.getWorkspaceRoot();
     const started = Date.now();
     try {
       await this.ensureParser();
-      const files = await this.collectFiles(root);
+      if (!current()) return;
+      const files = await this.collectFiles(root, current);
       const routes: StaticRoute[] = [];
       const databases: DatabaseHint[] = [];
       let parsedFiles = 0;
 
       for (const file of files) {
+        if (!current()) return;
         let content: string;
         try {
           content = (await readFile(file.absolute)).toString('utf8');
@@ -122,6 +132,7 @@ export class BackendRouteIndex {
         }
       }
 
+      if (!current()) return;
       this.state = {
         root,
         routes: dedupe(routes),
@@ -137,6 +148,7 @@ export class BackendRouteIndex {
         ms: Date.now() - started,
       });
     } catch (error) {
+      if (!current()) return;
       this.state = { root, routes: [], databases: [], builtAt: Date.now() };
       this.log.warn('No se pudo construir el índice de rutas estático', {
         root,
@@ -157,12 +169,12 @@ export class BackendRouteIndex {
     this.parserReady = true;
   }
 
-  private async collectFiles(root: string): Promise<CandidateFile[]> {
+  private async collectFiles(root: string, current: () => boolean): Promise<CandidateFile[]> {
     const rootReal = await realpath(root);
     const files: CandidateFile[] = [];
     const pending = [rootReal];
 
-    while (pending.length > 0) {
+    while (current() && pending.length > 0) {
       const directory = pending.pop();
       if (directory === undefined) {
         break;
@@ -182,15 +194,12 @@ export class BackendRouteIndex {
           pending.push(absolute);
           continue;
         }
-        if (!entry.isFile() || !SOURCE_EXTENSIONS.test(entry.name)) {
-          continue;
-        }
-        if (/\.(?:min|d)\.(?:js|ts)$/i.test(entry.name)) {
+        if (!entry.isFile() || !isRouteSource(entry.name)) {
           continue;
         }
         files.push({
           absolute,
-          relative: path.relative(rootReal, absolute).split(path.sep).join('/'),
+          relative: toPosixPath(path.relative(rootReal, absolute)),
         });
       }
     }

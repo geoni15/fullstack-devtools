@@ -9,6 +9,7 @@ import {
 } from 'react';
 import {
   emptySecurityReport,
+  mergeById,
   type ActivityEvent,
   type BackendLaunchRequest,
   type BrowserEvent,
@@ -35,7 +36,7 @@ export interface BrowserUiState {
 type Action =
   | { type: 'snapshot'; snapshot: BrowserSnapshot }
   | { type: 'state'; state: BrowserState }
-  | { type: 'requests'; requests: CapturedRequest[] }
+  | { type: 'requests'; requests: CapturedRequest[]; requestCount: number }
   | { type: 'cleared' }
   | { type: 'activity'; activity: ActivityEvent[] }
   | { type: 'activity-cleared' }
@@ -61,22 +62,16 @@ function mergeRequests(
   current: readonly CapturedRequest[],
   incoming: readonly CapturedRequest[],
 ): CapturedRequest[] {
-  const merged = new Map(current.map((request) => [request.id, request]));
-  for (const request of incoming) {
-    merged.set(request.id, request);
-  }
-  return [...merged.values()].sort((left, right) => left.startedAt - right.startedAt);
+  return mergeById(current, incoming, (left, right) => left.startedAt - right.startedAt);
 }
 
 function mergeActivity(
   current: readonly ActivityEvent[],
   incoming: readonly ActivityEvent[],
 ): ActivityEvent[] {
-  const merged = new Map(current.map((event) => [event.id, event]));
-  for (const event of incoming) {
-    merged.set(event.id, event);
-  }
-  return [...merged.values()].sort(
+  return mergeById(
+    current,
+    incoming,
     (left, right) => left.at - right.at || left.id.localeCompare(right.id),
   );
 }
@@ -85,11 +80,9 @@ function mergeConsole(
   current: readonly ConsoleEntry[],
   incoming: readonly ConsoleEntry[],
 ): ConsoleEntry[] {
-  const merged = new Map(current.map((entry) => [entry.id, entry]));
-  for (const entry of incoming) {
-    merged.set(entry.id, entry);
-  }
-  return [...merged.values()].sort(
+  return mergeById(
+    current,
+    incoming,
     (left, right) => left.at - right.at || left.id.localeCompare(right.id),
   );
 }
@@ -111,11 +104,14 @@ function reducer(state: BrowserUiState, action: Action): BrowserUiState {
       return {
         ...state,
         state: action.state,
-        busy: false,
-        error: action.state.error ?? state.error,
+        error: action.state.error,
       };
     case 'requests':
-      return { ...state, requests: mergeRequests(state.requests, action.requests) };
+      return {
+        ...state,
+        state: state.state === null ? null : { ...state.state, requestCount: action.requestCount },
+        requests: mergeRequests(state.requests, action.requests),
+      };
     case 'cleared':
       return { ...state, requests: [] };
     case 'activity':
@@ -151,7 +147,7 @@ function applyEvent(dispatch: (action: Action) => void, event: BrowserEvent): vo
       dispatch({ type: 'state', state: event.state });
       break;
     case 'requests':
-      dispatch({ type: 'requests', requests: event.requests });
+      dispatch({ type: 'requests', requests: event.requests, requestCount: event.requestCount });
       break;
     case 'requests-cleared':
       dispatch({ type: 'cleared' });

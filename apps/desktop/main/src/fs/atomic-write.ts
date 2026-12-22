@@ -13,12 +13,22 @@ export async function writeTextAtomic(
   target: string,
   content: string,
   mode?: number,
+  expectedMtimeMs?: number,
 ): Promise<void> {
   const temp = `${target}.${randomUUID()}.tmp`;
   await fs.promises.mkdir(path.dirname(target), { recursive: true });
   try {
     await fs.promises.writeFile(temp, content, 'utf8');
     if (mode !== undefined) await fs.promises.chmod(temp, mode);
+    if (expectedMtimeMs !== undefined) {
+      const latest = await fs.promises.stat(target);
+      if (Math.abs(latest.mtimeMs - expectedMtimeMs) > MTIME_TOLERANCE_MS) {
+        throw new BdtError(
+          ERROR_CODES.FILE_CONFLICT,
+          'El archivo cambió en disco desde que se abrió. Recarga o guarda encima.',
+        );
+      }
+    }
     await fs.promises.rename(temp, target);
   } catch (error) {
     await fs.promises.rm(temp, { force: true }).catch(() => undefined);
@@ -61,8 +71,9 @@ export async function saveTextFile(
   }
 
   try {
-    await writeTextAtomic(absolutePath, content, stat.mode);
+    await writeTextAtomic(absolutePath, content, stat.mode, baseMtimeMs);
   } catch (error) {
+    if (error instanceof BdtError && error.code === ERROR_CODES.FILE_CONFLICT) throw error;
     throw new BdtError(ERROR_CODES.WRITE_FAILED, 'No se pudo guardar el archivo.', {
       cause: error,
     });

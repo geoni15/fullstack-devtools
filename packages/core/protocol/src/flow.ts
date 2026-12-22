@@ -7,6 +7,37 @@ import type {
   RequestOrigin,
   RequestOutcome,
 } from './browser';
+import type { ProvenanceKind, UiTheme } from './visual';
+
+export type ProvenanceConfidence = 'direct' | 'heuristic';
+
+export interface ProvenanceTextSegment {
+  nodeIndex: number;
+  startOffset: number;
+  endOffset: number;
+  kind: ProvenanceKind;
+  label: string;
+  confidence: ProvenanceConfidence;
+  note: string | null;
+}
+
+export interface ProvenanceValue {
+  value: string;
+  kind: ProvenanceKind;
+  label: string;
+  confidence: ProvenanceConfidence;
+  requestKey: string | null;
+  jsonPath: string | null;
+  note: string | null;
+}
+
+export interface ProvenanceView {
+  activation: 'shift' | 'always';
+  overlay: 'outline' | 'tint' | 'both';
+  theme: UiTheme;
+  shiftHeld: boolean;
+  enabled: boolean;
+}
 
 export type FlowNodeType =
   | 'file'
@@ -205,11 +236,21 @@ export interface FlowStack {
   workspaceOpen: boolean;
 }
 
+export interface FlowInteractionOccurrence {
+  id: string;
+  nodeId: string;
+  key: string;
+  event: FlowInteractionEvent;
+  at: number;
+  submitterNodeId: string | null;
+}
+
 export interface FlowSnapshot {
   revision: number;
   builtAt: number;
   nodes: FlowNode[];
   edges: FlowEdge[];
+  interactions: FlowInteractionOccurrence[];
   stats: FlowStats;
   stack: FlowStack;
 }

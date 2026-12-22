@@ -6,6 +6,7 @@ import type {
   FlowElementKind,
   FlowEvidenceKind,
   FlowInteractionEvent,
+  FlowInteractionOccurrence as FlowInteractionOccurrenceView,
   FlowJsonMovement,
   FlowNode,
   FlowNodeType,
@@ -18,7 +19,13 @@ import type {
   InspectionSqlResult,
   RequestOutcome,
 } from '@bdt/protocol';
-import { handlerLabel, handlerProfileTags, requestStatusView } from '@bdt/protocol';
+import {
+  handlerLabel,
+  handlerProfileTags,
+  requestStatusView,
+  sourceLocationKey,
+  stripQuery,
+} from '@bdt/protocol';
 import { matchRoute, type StaticRoute } from '@bdt/routes-index';
 import { pickDatabaseHint } from './database-hints';
 import { hashText } from './hash-text';
@@ -30,6 +37,7 @@ import type { RuntimeProvenanceLink } from './runtime-link-ledger';
 import { normalizeSqlText, staticQueriesForRoute } from './sql-queries';
 import type { DatabaseHint } from './routes';
 import { createWorkspaceFileIndex } from './workspace-file-index';
+import { cloneInspectionSqlResult } from './sql-result';
 
 export interface FlowRuntimeSql {
   sql: string;
@@ -97,6 +105,12 @@ const FRAMEWORK_LABEL: Record<string, string> = {
 };
 
 const SUFFIX_NOTE = 'coincidencia por sufijo';
+
+// Misma ventana que la asociación SQL↔ruta del controller (INSPECTION_WINDOW_MS /
+// INSPECTION_LEEWAY_MS): la consulta capturada se atribuye a la ruta cuya petición
+// la ejecutó, no al archivo donde el driver disparó el hook.
+const SQL_WINDOW_MS = 3000;
+const SQL_WINDOW_LEEWAY_MS = 150;
 
 const KIND_LABEL: Record<FlowElementKind, string> = {
   structure: 'estructura',
@@ -225,18 +239,6 @@ function clipText(value: string, max: number): string {
   return `${clean.slice(0, Math.max(1, max - 1))}…`;
 }
 
-function copyResult(result: InspectionSqlResult | null | undefined): InspectionSqlResult | null {
-  if (result === null || result === undefined) return null;
-  return {
-    columns: [...result.columns],
-    rows: result.rows.map((row) => [...row]),
-    rowCount: result.rowCount,
-    truncated: result.truncated,
-    observedAt: result.observedAt,
-    driver: result.driver,
-  };
-}
-
 function relativeWorkspacePath(value: string | null | undefined): string | null {
   if (value === null || value === undefined) return null;
   const clean = value
@@ -281,11 +283,6 @@ function tableNodeId(table: string): string {
 function dialectEngine(dialect: string | null): string | null {
   if (dialect === null) return null;
   return DIALECT_ENGINE[dialect.toLowerCase()] ?? null;
-}
-
-function stripQuery(value: string): string {
-  const index = value.indexOf('?');
-  return index === -1 ? value : value.slice(0, index);
 }
 
 function jsonPathMatches(pattern: string, path: string): boolean {
@@ -398,7 +395,8 @@ function controlSubtitle(control: PageControl): string {
   if (control.inputType !== null && control.inputType !== '') parts.push(control.inputType);
   if (control.role !== null && control.role !== '') parts.push(control.role);
   if (control.handlers.length > 0) {
-    parts.push(`${String(control.handlers.length)} manejador(es) declarado(s)`);
+    const count = control.handlers.length;
+    parts.push(count === 1 ? '1 manejador declarado' : `${String(count)} manejadores declarados`);
   }
   if (control.kind === 'form' && control.formAction !== null) {
     parts.push(`${control.formMethod ?? 'GET'} ${control.formAction}`);
@@ -478,6 +476,19 @@ interface QueryShape {
   dialect: string | null;
   line: number;
   parse: 'ast' | 'fallback';
+  sql: string | null;
+}
+
+function applyQueryShape(node: FlowNode, query: QueryShape): void {
+  node.operation = query.operation;
+  node.dialect = query.dialect;
+  node.parse = query.parse;
+  node.sql = query.sql;
+  node.tablesRead = [...query.tablesRead];
+  node.tablesWritten = [...query.tablesWritten];
+  node.columns = query.columns?.map((column) => ({ ...column }));
+  node.selectStar = query.selectStar;
+  node.result = cloneInspectionSqlResult(query.result);
 }
 
 function querySubtitle(query: QueryShape, file: string | null): string {
@@ -492,6 +503,9 @@ function requestSendNote(
   handler: FlowTraceHandler,
   request: { initiatorFunction: string | null },
 ): string {
+  if (handler.name !== null && handler.name !== '' && request.initiatorFunction === handler.name) {
+    return 'La petición y el manejador comparten nombre, pero no una ubicación exacta verificada; asociación por nombre.';
+  }
   if (handler.name === null || handler.name === '') {
     return 'El manejador no tiene nombre; asociación por ventana del clic.';
   }
@@ -609,6 +623,18 @@ class FlowGraphBuilder {
       builtAt: Date.now(),
       nodes: [...this.nodes.values()],
       edges: [...this.edges.values()],
+      interactions: this.sortedOccurrences.map(
+        (occurrence) =>
+          ({
+            id: occurrence.id,
+            nodeId: `element:${occurrence.key}`,
+            key: occurrence.key,
+            event: occurrence.event,
+            at: occurrence.at,
+            submitterNodeId:
+              occurrence.submitterKey === null ? null : `element:${occurrence.submitterKey}`,
+          }) satisfies FlowInteractionOccurrenceView,
+      ),
       stats: this.stats(),
       stack: this.stack(),
     };
@@ -1083,7 +1109,8 @@ class FlowGraphBuilder {
         }
       }
       for (const frame of frames) {
-        const key = `${frame.url}\u0000${String(frame.line)}`;
+        const key = sourceLocationKey(frame);
+        if (key === null) continue;
         const group = requestsByLocation.get(key);
         if (group === undefined) {
           requestsByLocation.set(key, [request]);
@@ -1096,10 +1123,8 @@ class FlowGraphBuilder {
     for (const link of this.input.runtimeHandlers) {
       const handlerId = handlerNodeIdFor(link, `runtime:${link.element.key}`);
       if (!this.nodes.has(handlerId)) continue;
-      const direct =
-        link.url !== null && link.line !== null
-          ? requestsByLocation.get(`${link.url}\u0000${String(link.line)}`)
-          : undefined;
+      const locationKey = sourceLocationKey(link);
+      const direct = locationKey === null ? undefined : requestsByLocation.get(locationKey);
       if (direct !== undefined) {
         for (const request of direct) {
           const requestId = `request:${request.id}`;
@@ -1108,7 +1133,7 @@ class FlowGraphBuilder {
           if (this.edges.has(edgeId)) continue;
           this.addEdge('SENDS', handlerId, requestId, ['RUNTIME'], 'direct', {
             lastSeen: request.wallStartedAt,
-            note: `La petición se inició en ${link.url}:${String(link.line)}, la misma ubicación del manejador resuelto en el DOM; evidencia directa por ubicación.`,
+            note: `La petición se inició en ${link.url}:${String(link.line)}:${String(link.column)}, la misma ubicación del manejador resuelto en el DOM; evidencia directa por ubicación.`,
           });
         }
       }
@@ -1279,15 +1304,7 @@ class FlowGraphBuilder {
     node.subtitle = querySubtitle(query, route.file);
     node.file = route.file;
     node.line = query.line;
-    node.operation = query.operation;
-    node.dialect = query.dialect;
-    node.parse = query.parse;
-    node.sql = query.sql;
-    node.tablesRead = [...query.tablesRead];
-    node.tablesWritten = [...query.tablesWritten];
-    node.columns = query.columns.map((column) => ({ ...column }));
-    node.selectStar = query.selectStar;
-    node.result = copyResult(query.result);
+    applyQueryShape(node, query);
     node.note = query.note;
     node.occurrences = 0;
     this.addNode(node);
@@ -1544,9 +1561,7 @@ class FlowGraphBuilder {
 
       if (handlerId !== null && trace.handler !== null) {
         const direct =
-          trace.handler.name !== null &&
-          request.initiatorFunction !== null &&
-          request.initiatorFunction === trace.handler.name;
+          request.correlation === 'direct' && sourceLocationKey(trace.handler) !== null;
         this.addEdge(
           'SENDS',
           handlerId,
@@ -1556,7 +1571,9 @@ class FlowGraphBuilder {
           {
             lastSeen: request.wallStartedAt,
             traceIds: [trace.id],
-            note: direct ? null : requestSendNote(trace.handler, request),
+            note: direct
+              ? `La petición se inició en ${trace.handler.url}:${String(trace.handler.line)}:${String(trace.handler.column)}, la misma ubicación del manejador resuelto en el DOM; evidencia directa por ubicación.`
+              : requestSendNote(trace.handler, request),
           },
         );
       } else {
@@ -1623,15 +1640,7 @@ class FlowGraphBuilder {
     node.subtitle = querySubtitle(query, file);
     node.file = file;
     node.line = query.line;
-    node.operation = query.operation;
-    node.dialect = query.dialect;
-    node.parse = query.parse;
-    node.sql = query.sql;
-    node.tablesRead = [...query.tablesRead];
-    node.tablesWritten = [...query.tablesWritten];
-    node.columns = query.columns.map((column) => ({ ...column }));
-    node.selectStar = query.selectStar;
-    node.result = copyResult(query.result);
+    applyQueryShape(node, query);
     node.note = query.note;
     node.traceIds = [trace.id];
     node.occurrences = 0;
@@ -1663,7 +1672,7 @@ class FlowGraphBuilder {
     node.lastSeen = latest(node.lastSeen, at);
     node.occurrences += 1;
     if (query.result !== null) {
-      node.result = copyResult(query.result);
+      node.result = cloneInspectionSqlResult(query.result);
     }
     mergeStrings(node.traceIds, [trace.id]);
 
@@ -1692,15 +1701,7 @@ class FlowGraphBuilder {
     node.subtitle = querySubtitle(query, file);
     node.file = file;
     node.line = query.line > 0 ? query.line : null;
-    node.operation = query.operation;
-    node.dialect = query.dialect;
-    node.parse = query.parse;
-    node.sql = query.sql;
-    node.tablesRead = [...query.tablesRead];
-    node.tablesWritten = [...query.tablesWritten];
-    node.columns = query.columns.map((column) => ({ ...column }));
-    node.selectStar = query.selectStar;
-    node.result = copyResult(query.result);
+    applyQueryShape(node, query);
     node.note = appendNote(
       query.note,
       'Consulta observada en ejecución; sin sitio estático equivalente.',
@@ -1762,7 +1763,7 @@ class FlowGraphBuilder {
 
   private mergeRuntimeSql(node: FlowNode, entry: FlowRuntimeSql, payload: boolean): void {
     if (payload) {
-      node.result = copyResult(entry.result) ?? node.result;
+      node.result = cloneInspectionSqlResult(entry.result) ?? node.result;
       node.occurrences = Math.max(node.occurrences, entry.count);
       node.note = appendNote(
         node.note,
@@ -1808,20 +1809,13 @@ class FlowGraphBuilder {
       dialect: entry.dialect,
       line: line ?? 0,
       parse: entry.parse,
+      sql: entry.sql,
     };
     const node = baseNode(queryId, 'query', SQL_LABELS[entry.operation], ['RUNTIME']);
     node.subtitle = querySubtitle(shape, file);
     node.file = file;
     node.line = line;
-    node.operation = entry.operation;
-    node.dialect = entry.dialect;
-    node.parse = entry.parse;
-    node.sql = entry.sql;
-    node.tablesRead = [...entry.tablesRead];
-    node.tablesWritten = [...entry.tablesWritten];
-    node.columns = entry.columns.map((column) => ({ ...column }));
-    node.selectStar = entry.selectStar;
-    node.result = copyResult(entry.result);
+    applyQueryShape(node, shape);
     node.note = 'Consulta capturada del driver; sin sitio estático equivalente.';
     node.firstSeen = entry.observedAt;
     node.lastSeen = entry.observedAt;
@@ -1830,13 +1824,26 @@ class FlowGraphBuilder {
     this.registerQuerySql(queryId, entry.sql);
 
     const target = this.findFunctionNode(file, line);
-    if (target === null) {
-      node.note = appendNote(node.note, 'Sin función asociada.');
-    } else {
+    if (target !== null) {
       this.addEdge('QUERIES', target, queryId, ['RUNTIME'], 'heuristic', {
         note: 'Consulta capturada del driver; función por archivo y línea de la pila.',
         lastSeen: entry.observedAt,
       });
+    } else {
+      // El SQL suele ejecutarse en un servicio o repositorio fuera del rango del
+      // manejador indexado. Sin este respaldo la consulta queda huérfana y «Ver
+      // interacciones» no la alcanza desde el elemento que consume su dato.
+      const windowFunctions = this.sqlWindowFunctions(entry.observedAt);
+      if (windowFunctions.length === 0) {
+        node.note = appendNote(node.note, 'Sin función asociada.');
+      } else {
+        for (const functionId of windowFunctions) {
+          this.addEdge('QUERIES', functionId, queryId, ['RUNTIME'], 'heuristic', {
+            note: 'Consulta capturada del driver; asociación por ruta y ventana de 3 s.',
+            lastSeen: entry.observedAt,
+          });
+        }
+      }
     }
     this.projectTables(queryId, shape);
     this.projectDatabase(queryId, file, shape, entry.observedAt, []);
@@ -1967,6 +1974,24 @@ class FlowGraphBuilder {
     node.lastSeen = at;
     this.addNode(node);
     return id;
+  }
+
+  private sqlWindowFunctions(observedAt: number): string[] {
+    const ids: string[] = [];
+    const seen = new Set<string>();
+    for (const request of this.input.requests) {
+      if (isPreflight(request) || request.origin === 'external') continue;
+      const routeId = this.requestRoute.get(request.id);
+      if (routeId === undefined || routeId === null) continue;
+      const start = request.wallStartedAt - SQL_WINDOW_LEEWAY_MS;
+      const end = request.wallStartedAt + Math.max(request.durationMs ?? 0, 0) + SQL_WINDOW_MS;
+      if (observedAt < start || observedAt > end) continue;
+      const functionId = this.routeFunction.get(routeId);
+      if (functionId === undefined || seen.has(functionId)) continue;
+      seen.add(functionId);
+      ids.push(functionId);
+    }
+    return ids;
   }
 
   private findFunctionNode(file: string | null, line: number | null): string | null {

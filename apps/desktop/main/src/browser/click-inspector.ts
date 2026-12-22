@@ -3,13 +3,29 @@ import type {
   FlowInteractionEvent,
   HandlerProfile,
   HandlerSource,
+  InspectionCodeAccessibilityNode,
   InspectionCodeBlock,
+  InspectionCodeBoxModel,
+  InspectionCodeCommand,
+  InspectionCodeCssProperty,
+  InspectionCodeCssRule,
+  InspectionCodeDetail,
+  InspectionCodeListener,
+  InspectionCodeQuad,
+  InspectionCodeRange,
+  InspectionCodeTreeNode,
+  InspectionCodeTreeResult,
   InspectionElement,
   InspectionElementInfo,
   InspectionHandler,
   InspectionMode,
   InspectionRect,
+  ProvenanceTextSegment,
+  ProvenanceValue,
+  ProvenanceView,
 } from '@bdt/protocol';
+import { VISUAL_CSS } from '@bdt/protocol';
+import { asRecord, cleanString, finiteNumber } from '../guards';
 import type { Logger } from '../logger';
 import {
   HANDLER_PROFILE_CALL_SOURCE,
@@ -21,7 +37,9 @@ import {
   PAGE_DOM_HELPERS_SOURCE,
   isFlowInteractionEvent,
   parseElementRef,
+  parseTextSnapshot,
   type PageElementRef,
+  type PageTextNode,
 } from './page-inventory';
 import {
   RUNTIME_NETWORK_SOURCE,
@@ -60,7 +78,7 @@ ${PAGE_DOM_HELPERS_SOURCE}
       void error;
     }
   };
-  const describe = (el) => {
+  const describe = (el, includeTextSnapshot) => {
     const attribute = (name) => {
       try { return el.getAttribute(name); } catch (error) { void error; return null; }
     };
@@ -109,7 +127,24 @@ ${PAGE_DOM_HELPERS_SOURCE}
       }
     } catch (error) { void error; }
     const tag = typeof el.tagName === 'string' ? el.tagName.toLowerCase() : 'desconocido';
-    return { tag, text, role, ariaLabel, inputType, submitLike };
+    let textSnapshot = null;
+    if (includeTextSnapshot === true) {
+      try {
+        textSnapshot = __bdtPage.textSnapshotOf(el);
+      } catch (error) {
+        void error;
+      }
+    }
+    return {
+      tag,
+      text,
+      role,
+      ariaLabel,
+      inputType,
+      submitLike,
+      rawText: textSnapshot === null ? null : textSnapshot.rawText,
+      textNodes: textSnapshot === null ? [] : textSnapshot.textNodes,
+    };
   };
   const rectOf = (el) => {
     const rect = el.getBoundingClientRect();
@@ -182,6 +217,580 @@ ${PAGE_DOM_HELPERS_SOURCE}
 
   const hideBox = () => {
     if (boxHost !== null) style(boxHost, 'display', 'none');
+  };
+
+  let provenanceHost = null;
+  let provenanceRoot = null;
+  let provenancePaint = null;
+  let provenanceLegend = null;
+  let provenanceNote = null;
+  let provenanceFrame = 0;
+  let provenanceTarget = null;
+  let provenanceSegments = [];
+  let provenanceValues = [];
+  let provenanceValueIndex = new Map();
+  const frontendMutatedText = new WeakSet();
+  let provenanceView = {
+    activation: 'shift',
+    overlay: 'both',
+    theme: 'dark',
+    shiftHeld: false,
+    enabled: false,
+  };
+  const provenanceKinds = new Set(['html', 'frontend', 'json', 'backend', 'sql', 'table', 'unknown']);
+  const provenanceLabels = {
+    html: 'HTML/CSS',
+    frontend: 'Frontend',
+    json: 'JSON',
+    backend: 'Backend/ruta',
+    sql: 'SQL',
+    table: 'Tabla',
+    unknown: 'Sin procedencia',
+  };
+  const provenanceLegendItems = [
+    ['html', 'HTML/CSS'],
+    ['frontend', 'Frontend'],
+    ['json', 'JSON'],
+    ['backend', 'Backend/ruta'],
+    ['sql', 'SQL'],
+    ['table', 'Tabla'],
+    ['unknown', 'Sin procedencia'],
+  ];
+  const validProvenanceKind = (kind) => provenanceKinds.has(kind);
+  const validProvenanceConfidence = (confidence) => confidence === 'direct' || confidence === 'heuristic';
+
+  const ensureProvenanceOverlay = () => {
+    if (provenanceHost !== null && provenanceHost.isConnected && provenanceRoot !== null) return true;
+    const host = document.createElement('bdt-provenance-overlay');
+    style(host, 'position', 'fixed');
+    style(host, 'left', '0');
+    style(host, 'top', '0');
+    style(host, 'right', '0');
+    style(host, 'bottom', '0');
+    style(host, 'width', '100vw');
+    style(host, 'height', '100vh');
+    style(host, 'z-index', '2147483646');
+    style(host, 'pointer-events', 'none');
+    style(host, 'display', 'none');
+    style(host, 'margin', '0');
+    style(host, 'padding', '0');
+    style(host, 'overflow', 'hidden');
+    style(host, 'contain', 'layout style paint');
+    const shadow = host.attachShadow({ mode: 'closed' });
+    const sheet = document.createElement('style');
+    sheet.textContent =
+      ':host { all: initial; } * { box-sizing: border-box; }' +
+      ${JSON.stringify(VISUAL_CSS.replace(':root {', ':host, .layer {').replace(":root[data-theme='light']", ".layer[data-theme='light']"))} +
+      '.layer { position: absolute; inset: 0; pointer-events: none; color: var(--bdt-ink-2); font: 11px/1.35 "Segoe UI", system-ui, sans-serif; }' +
+      '.marks { position: absolute; inset: 0; pointer-events: none; }' +
+      '.mark { position: absolute; pointer-events: none; box-sizing: border-box; background: transparent; }' +
+      '.mark[data-kind="html"] { --origin: var(--origin-html); }' +
+      '.mark[data-kind="frontend"] { --origin: var(--origin-frontend); }' +
+      '.mark[data-kind="json"] { --origin: var(--origin-json); }' +
+      '.mark[data-kind="backend"] { --origin: var(--origin-backend); }' +
+      '.mark[data-kind="sql"] { --origin: var(--origin-sql); }' +
+      '.mark[data-kind="table"] { --origin: var(--origin-table); }' +
+      '.mark[data-kind="unknown"] { --origin: var(--origin-unknown); opacity: .7; }' +
+      '.mark.outline { border: 2px solid var(--origin); }' +
+      '.mark.text { border: 0; border-bottom: 2px solid var(--origin); }' +
+      '.mark.frontend.outline { border-style: double; border-width: 3px; }' +
+      '.mark.frontend.text { border-bottom-style: double; border-bottom-width: 3px; }' +
+      '.mark.json.outline, .mark.json.text { border-style: dotted; }' +
+      '.mark.backend.outline, .mark.backend.text { border-style: dashed; }' +
+      '.mark.sql.outline { border-style: solid; border-bottom-width: 4px; }' +
+      '.mark.table.outline { border-style: double; border-width: 3px; border-bottom-style: solid; border-bottom-width: 4px; }' +
+      '.mark.table.text { border-bottom-style: double; border-bottom-width: 3px; }' +
+      '.mark.unknown.outline, .mark.unknown.text { border-style: dashed; }' +
+      '.layer[data-overlay="tint"] .mark.outline, .layer[data-overlay="both"] .mark.outline,' +
+      '.layer[data-overlay="tint"] .mark.text, .layer[data-overlay="both"] .mark.text {' +
+      ' background-color: color-mix(in srgb, var(--origin) 20%, transparent); }' +
+      '.legend { position: absolute; left: 12px; bottom: 12px; max-width: calc(100vw - 24px); display: flex; flex-wrap: wrap;' +
+      ' align-items: center; gap: 6px 14px; padding: 8px 10px; background: var(--bdt-overlay); color: var(--bdt-ink-2); pointer-events: none; }' +
+      '.legend[hidden], .note[hidden] { display: none; }' +
+      '.legend-title { color: inherit; font-size: 9px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; }' +
+      '.key { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }' +
+      '.swatch { width: 18px; height: 8px; border: 2px solid var(--origin); background: transparent; }' +
+      '.key[data-kind="html"] { --origin: var(--origin-html); }' +
+      '.key[data-kind="frontend"] { --origin: var(--origin-frontend); }' +
+      '.key[data-kind="json"] { --origin: var(--origin-json); }' +
+      '.key[data-kind="backend"] { --origin: var(--origin-backend); }' +
+      '.key[data-kind="sql"] { --origin: var(--origin-sql); }' +
+      '.key[data-kind="table"] { --origin: var(--origin-table); }' +
+      '.key[data-kind="unknown"] { --origin: var(--origin-unknown); opacity: .7; }' +
+      '.key[data-kind="frontend"] .swatch { border-style: double; border-width: 3px; }' +
+      '.key[data-kind="json"] .swatch { border-style: dotted; }' +
+      '.key[data-kind="backend"] .swatch, .key[data-kind="unknown"] .swatch { border-style: dashed; }' +
+      '.key[data-kind="sql"] .swatch { border-bottom-style: dotted; }' +
+      '.key[data-kind="table"] .swatch { border-style: double; border-bottom-style: dotted; }' +
+      '.note { flex-basis: 100%; color: var(--origin-table); font-size: 10px; }';
+    shadow.append(sheet);
+    const root = document.createElement('div');
+    root.className = 'layer';
+    const paint = document.createElement('div');
+    paint.className = 'marks';
+    const legend = document.createElement('div');
+    legend.className = 'legend';
+    const title = document.createElement('span');
+    title.className = 'legend-title';
+    title.textContent = 'Procedencia';
+    legend.append(title);
+    for (const item of provenanceLegendItems) {
+      const key = document.createElement('span');
+      key.className = 'key';
+      key.dataset.kind = item[0];
+      const swatch = document.createElement('span');
+      swatch.className = 'swatch';
+      const label = document.createElement('span');
+      label.textContent = item[1];
+      key.append(swatch, label);
+      legend.append(key);
+    }
+    const note = document.createElement('span');
+    note.className = 'note';
+    note.textContent = 'Asociación heurística';
+    note.hidden = true;
+    legend.append(note);
+    root.append(paint, legend);
+    shadow.append(root);
+    (document.documentElement || document.body).append(host);
+    provenanceHost = host;
+    provenanceRoot = root;
+    provenancePaint = paint;
+    provenanceLegend = legend;
+    provenanceNote = note;
+    return true;
+  };
+
+  const clearProvenanceOverlay = () => {
+    if (provenanceFrame !== 0) {
+      try { cancelAnimationFrame(provenanceFrame); } catch (error) { void error; }
+      provenanceFrame = 0;
+    }
+    if (provenancePaint !== null) provenancePaint.replaceChildren();
+    if (provenanceHost !== null) style(provenanceHost, 'display', 'none');
+  };
+
+  const clearProvenanceState = () => {
+    provenanceSegments = [];
+    provenanceValues = [];
+    provenanceValueIndex = new Map();
+    provenanceTarget = null;
+    clearProvenanceOverlay();
+  };
+
+  const provenanceActive = () =>
+    inspectEnabled() &&
+    provenanceView.enabled === true &&
+    (provenanceView.activation === 'always' ||
+      globalThis.__BDT_SHIFT_HELD__ === true ||
+      provenanceView.shiftHeld === true ||
+      shiftHeldNow === true);
+
+  const syncProvenanceVisibility = () => {
+    if (!provenanceActive()) {
+      clearProvenanceOverlay();
+      return;
+    }
+    if (!ensureProvenanceOverlay()) return;
+    style(provenanceHost, 'display', 'block');
+    if (provenanceRoot !== null) {
+      provenanceRoot.dataset.overlay = provenanceView.overlay;
+      provenanceRoot.dataset.theme = provenanceView.theme;
+    }
+    scheduleProvenance();
+  };
+
+  const validSegment = (entry) =>
+    entry !== null &&
+    typeof entry === 'object' &&
+    Number.isSafeInteger(entry.nodeIndex) &&
+    entry.nodeIndex >= 0 &&
+    Number.isSafeInteger(entry.startOffset) &&
+    entry.startOffset >= 0 &&
+    Number.isSafeInteger(entry.endOffset) &&
+    entry.endOffset > entry.startOffset &&
+    validProvenanceKind(entry.kind) &&
+    validProvenanceConfidence(entry.confidence) &&
+    typeof entry.label === 'string';
+
+  const validValue = (entry) =>
+    entry !== null &&
+    typeof entry === 'object' &&
+    typeof entry.value === 'string' &&
+    entry.value.length > 0 &&
+    validProvenanceKind(entry.kind) &&
+    validProvenanceConfidence(entry.confidence) &&
+    typeof entry.label === 'string';
+
+  const hoverSnapshotMatches = (target = hoverTarget) => {
+    if (target !== hoverTarget || !(target instanceof Element) || !target.isConnected || hoverTextSnapshot === null) return false;
+    try {
+      const current = __bdtPage.textSnapshotOf(target);
+      if (current.rawText !== hoverTextSnapshot.rawText || current.textNodes.length !== hoverTextSnapshot.textNodes.length) return false;
+      for (let index = 0; index < current.textNodes.length; index += 1) {
+        const left = current.textNodes[index];
+        const right = hoverTextSnapshot.textNodes[index];
+        if (!left || !right || left.nodeIndex !== right.nodeIndex || left.startOffset !== right.startOffset || left.endOffset !== right.endOffset || left.text !== right.text) return false;
+      }
+      return true;
+    } catch (error) {
+      void error;
+      return false;
+    }
+  };
+  globalThis.__bdtSetProvenanceView = (view) => {
+    if (!view || typeof view !== 'object') return;
+    provenanceView = {
+      activation: view.activation === 'always' ? 'always' : 'shift',
+      overlay: view.overlay === 'outline' || view.overlay === 'tint' ? view.overlay : 'both',
+      theme: view.theme === 'light' ? 'light' : 'dark',
+      shiftHeld: view.shiftHeld === true,
+      enabled: view.enabled === true,
+    };
+    if (tipRoot !== null) tipRoot.dataset.theme = provenanceView.theme;
+    syncProvenanceVisibility();
+  };
+  globalThis.__bdtApplyProvenance = (segments) => {
+    provenanceTarget = hoverTarget instanceof Element && hoverTarget.isConnected ? hoverTarget : null;
+    provenanceSegments = provenanceTarget !== null && hoverSnapshotMatches()
+      ? (Array.isArray(segments) ? segments.filter(validSegment) : [])
+      : [];
+    scheduleProvenance();
+  };
+  globalThis.__bdtSetProvenanceValues = (values) => {
+    provenanceValues = Array.isArray(values) ? values.filter(validValue) : [];
+    const index = new Map();
+    for (const entry of provenanceValues) {
+      const first = entry.value.charAt(0);
+      const bucket = index.get(first) ?? [];
+      bucket.push(entry);
+      index.set(first, bucket);
+    }
+    provenanceValueIndex = index;
+    scheduleProvenance();
+  };
+  globalThis.__bdtClearProvenance = clearProvenanceState;
+  globalThis.__bdtProvenanceSync = syncProvenanceVisibility;
+
+  const scheduleProvenance = () => {
+    if (!provenanceActive()) {
+      clearProvenanceOverlay();
+      return;
+    }
+    if (!ensureProvenanceOverlay()) return;
+    if (provenanceFrame !== 0) return;
+    provenanceFrame = requestAnimationFrame(() => {
+      provenanceFrame = 0;
+      if (!provenanceActive()) {
+        clearProvenanceOverlay();
+        return;
+      }
+      renderProvenance();
+    });
+  };
+
+  const ownProvenanceElement = (node) => {
+    if (!(node instanceof Element)) return false;
+    try {
+      return node.closest('bdt-provenance-overlay, bdt-hover-tip, bdt-hover-box, bdt-map-highlight') !== null;
+    } catch (error) {
+      void error;
+      return false;
+    }
+  };
+
+  const visibleProvenanceRect = (element) => {
+    if (!(element instanceof Element) || !element.isConnected || ownProvenanceElement(element)) return null;
+    const tag = typeof element.tagName === 'string' ? element.tagName.toLowerCase() : '';
+    if (tag === 'script' || tag === 'style' || tag === 'noscript' || tag === 'template' || tag === 'head' || tag === 'meta' || tag === 'link' || tag === 'title') return null;
+    try {
+      if (typeof element.checkVisibility === 'function' && !element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return null;
+      const rect = element.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return null;
+      if (rect.right <= 0 || rect.bottom <= 0 || rect.left >= window.innerWidth || rect.top >= window.innerHeight) return null;
+      const computed = getComputedStyle(element);
+      if (computed.display === 'none' || computed.visibility === 'hidden' || computed.visibility === 'collapse' || computed.opacity === '0') return null;
+      return rect;
+    } catch (error) {
+      void error;
+      return null;
+    }
+  };
+
+  const valueIntervals = (text, allowSubstring) => {
+    const intervals = [];
+    const candidates = new Set();
+    for (const char of text) {
+      const bucket = provenanceValueIndex.get(char);
+      if (bucket !== undefined) {
+        for (const entry of bucket) candidates.add(entry);
+      }
+    }
+    for (const entry of candidates) {
+      const value = entry.value;
+      if (value === '') continue;
+      let from = 0;
+      while (from <= text.length - value.length) {
+        const index = text.indexOf(value, from);
+        if (index === -1) break;
+        from = index + 1;
+        if (!allowSubstring && index !== 0) continue;
+        if (!allowSubstring && index + value.length !== text.length) continue;
+        if (allowSubstring && value.length < text.length) {
+          const before = index > 0 ? text.charAt(index - 1) : '';
+          const after = index + value.length < text.length ? text.charAt(index + value.length) : '';
+          const first = value.charAt(0);
+          const last = value.charAt(value.length - 1);
+          if (before !== '' && first !== '' && /[\p{L}\p{N}_]/u.test(before) && /[\p{L}\p{N}_]/u.test(first)) continue;
+          if (after !== '' && last !== '' && /[\p{L}\p{N}_]/u.test(after) && /[\p{L}\p{N}_]/u.test(last)) continue;
+        }
+        intervals.push({
+          start: index,
+          end: index + value.length,
+          kind: entry.kind,
+          label: entry.label,
+          confidence: entry.confidence,
+          note: typeof entry.note === 'string' ? entry.note : null,
+          priority: 1,
+        });
+      }
+    }
+    return intervals;
+  };
+
+  const resolveTextIntervals = (text, explicit, defaultKind, defaultConfidence) => {
+    const intervals = explicit.slice();
+    for (const entry of valueIntervals(text, true)) intervals.push(entry);
+    if (intervals.length === 0) {
+      return text.trim() === '' ? [] : [{ start: 0, end: text.length, kind: defaultKind, label: provenanceLabels[defaultKind], confidence: defaultConfidence, note: null }];
+    }
+    const boundaries = new Set([0, text.length]);
+    for (const interval of intervals) {
+      boundaries.add(Math.max(0, Math.min(text.length, interval.start)));
+      boundaries.add(Math.max(0, Math.min(text.length, interval.end)));
+    }
+    const points = Array.from(boundaries).sort((left, right) => left - right);
+    const result = [];
+    for (let index = 0; index < points.length - 1; index += 1) {
+      const start = points[index];
+      const end = points[index + 1];
+      if (start === undefined || end === undefined || end <= start || text.slice(start, end).trim() === '') continue;
+      const covering = intervals.filter((interval) => interval.start <= start && interval.end >= end);
+      let chosen = null;
+      if (covering.length === 0) {
+        chosen = { start, end, kind: defaultKind, label: provenanceLabels[defaultKind], confidence: defaultConfidence, note: null };
+      } else {
+        const explicitCovering = covering.filter((interval) => interval.priority === 2);
+        const pool = explicitCovering.length > 0 ? explicitCovering : covering;
+        const direct = pool.filter((interval) => interval.confidence === 'direct');
+        const ranked = direct.length > 0 ? direct : pool;
+        const kinds = new Set(ranked.map((interval) => interval.kind));
+        if (kinds.size > 1) {
+          chosen = { start, end, kind: 'unknown', label: provenanceLabels.unknown, confidence: 'heuristic', note: 'Conflicto de procedencia' };
+        } else {
+          chosen = { ...ranked[0], start, end };
+        }
+      }
+      const previous = result[result.length - 1];
+      if (previous && previous.end === start && previous.kind === chosen.kind && previous.confidence === chosen.confidence && previous.label === chosen.label && previous.note === chosen.note) {
+        previous.end = end;
+      } else {
+        result.push(chosen);
+      }
+    }
+    return result;
+  };
+
+  const wholeValueKind = (text, fallback, fallbackConfidence) => {
+    if (text === '') return { kind: fallback, confidence: fallbackConfidence };
+    const matches = valueIntervals(text, false);
+    if (matches.length === 0) return { kind: fallback, confidence: fallbackConfidence };
+    const direct = matches.filter((entry) => entry.confidence === 'direct');
+    const ranked = direct.length > 0 ? direct : matches;
+    const kinds = new Set(ranked.map((entry) => entry.kind));
+    if (kinds.size > 1) return { kind: 'unknown', confidence: 'heuristic' };
+    const selected = ranked[0];
+    return { kind: selected.kind, confidence: selected.confidence };
+  };
+
+  const renderProvenance = () => {
+    if (provenancePaint === null || provenanceLegend === null || provenanceNote === null) return;
+    const fragment = document.createDocumentFragment();
+    let sawHeuristic = false;
+    const addMark = (rect, kind, confidence, label, textMark) => {
+      if (!rect || rect.width <= 0 || rect.height <= 0) return;
+      if (confidence === 'heuristic') sawHeuristic = true;
+      const mark = document.createElement('div');
+      mark.className = (textMark ? 'mark text ' : 'mark outline ') + kind;
+      mark.dataset.kind = kind;
+      mark.dataset.label = label;
+      style(mark, 'left', String(rect.left) + 'px');
+      style(mark, 'top', String(rect.top) + 'px');
+      style(mark, 'width', String(rect.width) + 'px');
+      style(mark, 'height', String(rect.height) + 'px');
+      fragment.append(mark);
+    };
+    const frontendCache = new WeakMap();
+    const frontendObserved = (element) => {
+      if (!(element instanceof Element)) return false;
+      const cached = frontendCache.get(element);
+      if (cached !== undefined) return cached;
+      frontendCache.set(element, false);
+      try {
+        if (__bdtPage.handlersOf(element, false).length > 0) {
+          frontendCache.set(element, true);
+          return true;
+        }
+        const keys = Object.keys(element);
+        for (const key of keys) {
+          if (key.indexOf('__reactFiber$') === 0 || key.indexOf('__reactInternalInstance$') === 0 || key === '__vueParentComponent') {
+            frontendCache.set(element, true);
+            return true;
+          }
+        }
+      } catch (error) {
+        void error;
+      }
+      return false;
+    };
+    const targetRecords = provenanceTarget instanceof Element && provenanceTarget.isConnected && hoverSnapshotMatches(provenanceTarget)
+      ? __bdtPage.textNodeRecordsOf(provenanceTarget)
+      : [];
+    const targetIndexes = new Map();
+    const segmentsByNode = new Map();
+    for (const record of targetRecords) targetIndexes.set(record.node, record.nodeIndex);
+    for (const segment of provenanceSegments) {
+      const list = segmentsByNode.get(segment.nodeIndex) ?? [];
+      list.push({
+        start: segment.startOffset,
+        end: segment.endOffset,
+        kind: segment.kind,
+        label: segment.label,
+        confidence: segment.confidence,
+        note: typeof segment.note === 'string' ? segment.note : null,
+        priority: 2,
+      });
+      segmentsByNode.set(segment.nodeIndex, list);
+    }
+    const paintText = (node, defaultKind, defaultConfidence) => {
+      if (!(node instanceof Text) || node.data === '') return;
+      const nodeIndex = targetIndexes.get(node);
+      const explicit = nodeIndex === undefined ? [] : (segmentsByNode.get(nodeIndex) ?? []).filter((segment) => segment.end <= node.data.length);
+      const intervals = resolveTextIntervals(node.data, explicit, defaultKind, defaultConfidence);
+      if (intervals.length === 0) return;
+      const range = document.createRange();
+      for (const interval of intervals) {
+        try {
+          range.setStart(node, interval.start);
+          range.setEnd(node, interval.end);
+          const rects = range.getClientRects();
+          for (const rect of rects) {
+            if (rect.width <= 0 || rect.height <= 0) continue;
+            addMark(rect, interval.kind, interval.confidence, interval.label, true);
+          }
+        } catch (error) {
+          void error;
+        }
+      }
+    };
+    const roots = [document];
+    const seenElements = new WeakSet();
+    const outlineTags = new Set(['input', 'select', 'textarea', 'button', 'a', 'area', 'form', 'details', 'summary', 'img', 'picture', 'video', 'audio', 'canvas', 'svg', 'iframe', 'object', 'embed']);
+    try {
+      while (roots.length > 0) {
+        const root = roots.pop();
+        if (!root) continue;
+        let nodes = [];
+        try { nodes = Array.from(root.querySelectorAll('*')); } catch (error) { void error; }
+        for (const element of nodes) {
+          if (seenElements.has(element)) continue;
+          seenElements.add(element);
+          try { if (element.shadowRoot) roots.push(element.shadowRoot); } catch (error) { void error; }
+          const rect = visibleProvenanceRect(element);
+          if (rect === null) continue;
+          const tag = typeof element.tagName === 'string' ? element.tagName.toLowerCase() : '';
+          const frontend = frontendObserved(element);
+          let scriptedText = false;
+          let elementChildren = 0;
+          for (const child of element.childNodes) {
+            if (child.nodeType === 3) {
+              const childFrontend = frontend || frontendMutatedText.has(child);
+              if (childFrontend) scriptedText = true;
+              paintText(child, childFrontend ? 'frontend' : 'html', childFrontend ? 'heuristic' : 'direct');
+            } else if (child.nodeType === 1) elementChildren += 1;
+          }
+          const defaultKind = frontend || scriptedText ? 'frontend' : 'html';
+          const defaultConfidence = frontend || scriptedText ? 'heuristic' : 'direct';
+          if (elementChildren > 0 && !outlineTags.has(tag)) continue;
+          let textValue = '';
+          try {
+            if (tag === 'input' || tag === 'textarea') textValue = typeof element.value === 'string' ? element.value : '';
+            else if (tag === 'select') {
+              const option = element.options && element.selectedIndex >= 0 ? element.options[element.selectedIndex] : null;
+              textValue = option ? option.textContent || '' : '';
+            }
+          } catch (error) {
+            void error;
+          }
+          if (textValue === '') {
+            try { textValue = element.textContent || ''; } catch (error) { void error; }
+          }
+          const matched = wholeValueKind(textValue, defaultKind, defaultConfidence);
+          let kind = matched.kind;
+          let confidence = matched.confidence;
+          if (textValue === '' && !frontend) {
+            if (tag === 'canvas' || tag.indexOf('-') !== -1) {
+              kind = 'unknown';
+              confidence = 'heuristic';
+            }
+          }
+          addMark(rect, kind, confidence, provenanceLabels[kind], false);
+        }
+      }
+    } catch (error) {
+      void error;
+    }
+    provenancePaint.replaceChildren(fragment);
+    provenanceNote.hidden = !sawHeuristic;
+    if (provenanceRoot !== null) {
+      provenanceRoot.dataset.overlay = provenanceView.overlay;
+      provenanceRoot.dataset.theme = provenanceView.theme;
+    }
+    style(provenanceHost, 'display', 'block');
+  };
+
+  window.addEventListener('scroll', scheduleProvenance, true);
+  window.addEventListener('resize', scheduleProvenance, true);
+  window.addEventListener('pagehide', clearProvenanceState, true);
+  const syncShiftFromEvent = (event) => {
+    const next = event.shiftKey === true;
+    if (shiftHeldNow === next) return;
+    shiftHeldNow = next;
+    syncTipVisibility();
+    syncProvenanceVisibility();
+  };
+  window.addEventListener('mousemove', syncShiftFromEvent, true);
+  window.addEventListener('pointermove', syncShiftFromEvent, true);
+
+  globalThis.__bdtDestroyInspector = () => {
+    if (observer !== null) observer.disconnect();
+    observer = null;
+    if (domTimer !== null) clearTimeout(domTimer);
+    domTimer = null;
+    if (scrollTimer !== null) clearTimeout(scrollTimer);
+    scrollTarget = null;
+    scrollTimer = null;
+    if (hoverEmitTimer !== null) clearTimeout(hoverEmitTimer);
+    hoverEmitTimer = null;
+    clearMapHighlightTimers();
+    clearMapHighlightHosts();
+    clearProvenanceState();
+    for (const host of [tipHost, boxHost, provenanceHost]) {
+      try { if (host) host.remove(); } catch (error) { void error; }
+    }
+    tipHost = null;
+    boxHost = null;
+    provenanceHost = null;
   };
 
   let mapHighlightTimers = [];
@@ -311,43 +920,44 @@ ${PAGE_DOM_HELPERS_SOURCE}
     style(host, 'contain', 'layout style');
 
     const shadow = host.attachShadow({ mode: 'closed' });
-    const css = ':host { all: initial; } * { box-sizing: border-box; margin: 0; padding: 0; }' +
-      '.tip { position: relative; width: 430px; max-width: 92vw; max-height: calc(100vh - 20px); overflow-y: auto; overscroll-behavior: contain; background: #0b1118; color: #d4d4d4; font: 11px/1.45 "Cascadia Mono", Consolas, monospace; }' +
+    const css = ${JSON.stringify(VISUAL_CSS.replace(':root {', '.tip {').replace(":root[data-theme='light']", ".tip[data-theme='light']"))} +
+      ':host { all: initial; } * { box-sizing: border-box; margin: 0; padding: 0; }' +
+      '.tip { position: relative; width: 430px; max-width: 92vw; max-height: calc(100vh - 20px); overflow-y: auto; overscroll-behavior: contain; background: var(--bdt-bg); color: var(--bdt-ink); font: 12px/1.45 var(--bdt-mono); }' +
       '.tip::-webkit-scrollbar { width: 10px; }' +
-      '.tip::-webkit-scrollbar-track { background: #0b1118; }' +
-      '.tip::-webkit-scrollbar-thumb { background: #24384c; }' +
-      '.tip::-webkit-scrollbar-thumb:hover { background: #33506b; }' +
-      '.mode { padding: 3px 8px; background: #1d3a5c; color: #cfe6ff; font: 600 9px/1.5 system-ui, "Segoe UI", sans-serif; letter-spacing: 0.08em; text-transform: uppercase; }' +
-      '.mode[data-mode="frontend"] { background: #3a2a56; color: #e6d6ff; }' +
-      '.mode[data-mode="backend"] { background: #163a2a; color: #c8f0d8; }' +
-      '.mode[data-mode="request"] { background: #3a2a1b; color: #ffd7a8; }' +
-      '.mode[data-mode="database"] { background: #1f3a3a; color: #b8e8e8; }' +
-      '.hint { padding: 3px 8px; background: #101923; color: #8b98a5; font: 9px/1.5 system-ui, "Segoe UI", sans-serif; letter-spacing: 0.04em; }' +
-      '.block { position: absolute; top: 0; right: 0; padding: 3px 8px; background: #1d3a5c; color: #cfe6ff; font: 600 9px/1.5 system-ui, "Segoe UI", sans-serif; letter-spacing: 0.08em; cursor: pointer; pointer-events: auto; }' +
-      '.block:hover { background: #27507c; }' +
+      '.tip::-webkit-scrollbar-track { background: var(--bdt-bg); }' +
+      '.tip::-webkit-scrollbar-thumb { background: var(--bdt-surface-3); }' +
+      '.tip::-webkit-scrollbar-thumb:hover { background: var(--bdt-surface-4); }' +
+      '.mode { padding: 3px 8px; background: var(--bdt-blue-field); color: var(--bdt-blue); font: 600 10px/1.5 var(--bdt-ui); letter-spacing: 0.08em; text-transform: uppercase; }' +
+      '.mode[data-mode="frontend"] { background: var(--bdt-surface-2); color: var(--bdt-violet); }' +
+      '.mode[data-mode="backend"] { background: var(--bdt-surface-2); color: var(--bdt-green); }' +
+      '.mode[data-mode="request"] { background: var(--bdt-surface-2); color: var(--bdt-amber); }' +
+      '.mode[data-mode="database"] { background: var(--bdt-surface-2); color: var(--bdt-teal); }' +
+      '.hint { padding: 3px 8px; background: var(--bdt-surface); color: var(--bdt-ink-3); font: 10px/1.5 var(--bdt-ui); letter-spacing: 0.04em; }' +
+      '.block { position: absolute; top: 0; right: 0; padding: 3px 8px; background: var(--bdt-blue-field); color: var(--bdt-blue); font: 600 10px/1.5 var(--bdt-ui); letter-spacing: 0.08em; cursor: pointer; pointer-events: auto; }' +
+      '.block:hover { background: var(--bdt-surface-4); }' +
       '.block[hidden] { display: none; }' +
-      '.title { padding: 6px 8px 0; color: #e6edf3; font: 600 12px/1.4 system-ui, "Segoe UI", sans-serif; word-break: break-word; }' +
-      '.sub { padding: 1px 8px 4px; color: #7d8b99; font-size: 10px; word-break: break-word; }' +
+      '.title { padding: 6px 8px 0; color: var(--bdt-ink); font: 600 12px/1.4 var(--bdt-ui); word-break: break-word; }' +
+      '.sub { padding: 1px 8px 4px; color: var(--bdt-ink-3); font-size: 10px; word-break: break-word; }' +
       '.rows { display: flex; flex-direction: column; }' +
       '.row { display: flex; gap: 8px; padding: 2px 8px; }' +
-      '.row:nth-child(even) { background: #101923; }' +
-      '.label { flex: none; width: 78px; color: #7d8b99; }' +
-      '.value { flex: 1; color: #d4d4d4; white-space: pre-wrap; word-break: break-word; }' +
-      '.row.is-ok .value { color: #9fe3b8; }' +
-      '.row.is-warn .value { color: #ffd7a8; }' +
-      '.row.is-dim .value { color: #8b98a5; }' +
-      '.code { margin: 4px 8px 0; padding: 4px 6px; background: #070c11; overflow-x: auto; }' +
+      '.row:nth-child(even) { background: var(--bdt-surface); }' +
+      '.label { flex: none; width: 78px; color: var(--bdt-ink-3); }' +
+      '.value { flex: 1; color: var(--bdt-ink); white-space: pre-wrap; word-break: break-word; }' +
+      '.row.is-ok .value { color: var(--bdt-green); }' +
+      '.row.is-warn .value { color: var(--bdt-amber); }' +
+      '.row.is-dim .value { color: var(--bdt-ink-3); }' +
+      '.code { margin: 4px 8px 0; padding: 4px 6px; background: var(--bdt-canvas); overflow-x: auto; }' +
       '.code::-webkit-scrollbar { height: 8px; }' +
-      '.code::-webkit-scrollbar-track { background: #070c11; }' +
-      '.code::-webkit-scrollbar-thumb { background: #24384c; }' +
-      '.code-head { color: #a9cdf0; font-size: 10px; padding-bottom: 3px; word-break: break-all; }' +
+      '.code::-webkit-scrollbar-track { background: var(--bdt-canvas); }' +
+      '.code::-webkit-scrollbar-thumb { background: var(--bdt-surface-3); }' +
+      '.code-head { color: var(--bdt-blue); font-size: 10px; padding-bottom: 3px; word-break: break-all; }' +
       '.code-line { display: flex; gap: 8px; white-space: pre; }' +
-      '.code-number { flex: none; width: 34px; color: #56616d; text-align: right; }' +
-      '.code-text { color: #d4d4d4; }' +
+      '.code-number { flex: none; width: 34px; color: var(--bdt-ink-3); text-align: right; }' +
+      '.code-text { color: var(--bdt-ink); }' +
       '.tip.is-frozen .is-link { cursor: pointer; }' +
-      '.tip.is-frozen .code-line.is-link:hover { background: #132433; }' +
-      '.tip.is-frozen .code-head.is-link:hover { color: #d6e9ff; }' +
-      '.footer { padding: 4px 8px 0; color: #7d8b99; font-size: 10px; }' +
+      '.tip.is-frozen .code-line.is-link:hover { background: var(--bdt-blue-field); }' +
+      '.tip.is-frozen .code-head.is-link:hover { color: var(--bdt-blue); }' +
+      '.footer { padding: 4px 8px 0; color: var(--bdt-ink-3); font-size: 10px; }' +
       '.footer[hidden] { display: none; }';
     try {
       const sheet = new CSSStyleSheet();
@@ -362,6 +972,7 @@ ${PAGE_DOM_HELPERS_SOURCE}
     const root = document.createElement('div');
     root.className = 'tip';
     tipRoot = root;
+    root.dataset.theme = provenanceView.theme;
     tipBlock = document.createElement('div');
     tipBlock.className = 'block';
     tipBlock.textContent = 'bloquear';
@@ -562,10 +1173,14 @@ ${PAGE_DOM_HELPERS_SOURCE}
   let hoverTarget = null;
   let hoverX = 0;
   let hoverY = 0;
+  let hoverTextSnapshot = null;
 
   globalThis.__bdtHoverClear = () => {
     if (tipFrozen) return;
     hoverTarget = null;
+    hoverTextSnapshot = null;
+    provenanceTarget = null;
+    provenanceSegments = [];
     globalThis.__bdtHoverTarget = null;
     lastTipData = null;
     lastHoverSent = null;
@@ -576,6 +1191,9 @@ ${PAGE_DOM_HELPERS_SOURCE}
   const endHover = () => {
     if (tipFrozen || hoverTarget === null) return;
     hoverTarget = null;
+    hoverTextSnapshot = null;
+    provenanceTarget = null;
+    provenanceSegments = [];
     globalThis.__bdtHoverTarget = null;
     lastTipData = null;
     lastHoverSent = null;
@@ -598,7 +1216,8 @@ ${PAGE_DOM_HELPERS_SOURCE}
       return;
     }
     lastHoverSent = { target, x: rx, y: ry };
-    emit({
+    const element = describe(target, true);
+    const payload = {
       kind: 'hover',
       x: rx,
       y: ry,
@@ -606,8 +1225,23 @@ ${PAGE_DOM_HELPERS_SOURCE}
       docY: Math.round(window.scrollY + y),
       rect: rectOf(target),
       ref: refOfControl(target),
-      element: describe(target),
-    });
+      element,
+    };
+    // El límite de señal existente se conserva. Un Text enorme no debe impedir
+    // que el hover siga llegando al controller; en ese caso se omiten los
+    // offsets en vez de truncarlos y convertir índices reales en falsos.
+    try {
+      if (JSON.stringify(payload).length > 16384) {
+        delete element.rawText;
+        delete element.textNodes;
+      }
+    } catch (error) {
+      void error;
+    }
+    hoverTextSnapshot = typeof element.rawText === 'string' && Array.isArray(element.textNodes)
+      ? { rawText: element.rawText, textNodes: element.textNodes }
+      : null;
+    emit(payload);
   };
 
   let hoverEmitTimer = null;
@@ -615,6 +1249,11 @@ ${PAGE_DOM_HELPERS_SOURCE}
     if (globalThis.__BDT_INSPECT_ENABLED__ === false) return;
     if (!(target instanceof Element) || !target.isConnected) return;
     const hit = deepTarget(target, hoverX, hoverY);
+    if (hoverTarget !== hit) {
+      provenanceTarget = null;
+      provenanceSegments = [];
+      hoverTextSnapshot = null;
+    }
     hoverTarget = hit;
     globalThis.__bdtHoverTarget = hit;
     showBox(rectOf(hit));
@@ -630,10 +1269,10 @@ ${PAGE_DOM_HELPERS_SOURCE}
   const inspectEnabled = () => globalThis.__BDT_INSPECT_ENABLED__ !== false;
   const ownUi = (node) => {
     if (node === null || node === undefined) return false;
-    if (node === tipHost || node === boxHost) return true;
+    if (node === tipHost || node === boxHost || node === provenanceHost) return true;
     if (!(node instanceof Element)) return false;
     try {
-      return node.closest('bdt-hover-tip, bdt-hover-box') !== null;
+      return node.closest('bdt-hover-tip, bdt-hover-box, bdt-map-highlight, bdt-provenance-overlay') !== null;
     } catch (error) {
       void error;
       return false;
@@ -836,6 +1475,7 @@ ${PAGE_DOM_HELPERS_SOURCE}
       observer.observe(root, {
         childList: true,
         subtree: true,
+        characterData: true,
         attributes: true,
         attributeFilter: [
           'class', 'style', 'hidden', 'disabled', 'role', 'aria-label',
@@ -882,8 +1522,30 @@ ${PAGE_DOM_HELPERS_SOURCE}
     }
     return false;
   };
+  const markFrontendText = (node) => {
+    if (node instanceof Text) {
+      frontendMutatedText.add(node);
+      return;
+    }
+    if (!(node instanceof Element)) return;
+    const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+    let current = walker.nextNode();
+    while (current !== null) {
+      frontendMutatedText.add(current);
+      current = walker.nextNode();
+    }
+  };
   const createObserver = () => new MutationObserver((records) => {
-    if (!inspectEnabled() || !mutationRelevant(records)) return;
+    if (!inspectEnabled()) return;
+    for (const record of records) {
+      if (record.target instanceof Element && ownUi(record.target)) continue;
+      if (record.type === 'characterData') markFrontendText(record.target);
+      if (record.type === 'childList') {
+        for (const node of record.addedNodes) markFrontendText(node);
+      }
+    }
+    if (!provenanceActive() || !mutationRelevant(records)) return;
+    scheduleProvenance();
     for (const record of records) {
       for (const node of record.addedNodes) {
         try {
@@ -905,7 +1567,6 @@ ${PAGE_DOM_HELPERS_SOURCE}
     observedRoots = new WeakSet();
     observeRoot(document);
   };
-  ensureObserver();
 
   window.addEventListener('mousemove', (event) => {
     if (globalThis.__BDT_INSPECT_ENABLED__ === false) return;
@@ -932,7 +1593,12 @@ ${PAGE_DOM_HELPERS_SOURCE}
     if (event.target === tipHost || event.target === boxHost) return;
     endHover();
   }, true);
-  window.addEventListener('blur', endHover, true);
+  window.addEventListener('blur', () => {
+    shiftHeldNow = false;
+    syncTipVisibility();
+    syncProvenanceVisibility();
+    endHover();
+  }, true);
 
   window.addEventListener('click', (event) => {
     if (!inspectEnabled()) return;
@@ -990,9 +1656,8 @@ ${PAGE_DOM_HELPERS_SOURCE}
     });
   }, true);
   window.addEventListener('keydown', (event) => {
-    if (event.key === 'Shift' && !shiftHeldNow) {
-      shiftHeldNow = true;
-      syncTipVisibility();
+    if (event.key === 'Shift') {
+      syncShiftFromEvent(event);
       return;
     }
     if (event.key === 'Control' && !event.repeat) {
@@ -1005,22 +1670,26 @@ ${PAGE_DOM_HELPERS_SOURCE}
     hideTip();
     hideBox();
     hoverTarget = null;
+    hoverTextSnapshot = null;
+    provenanceTarget = null;
+    provenanceSegments = [];
     globalThis.__bdtHoverTarget = null;
     globalThis.__bdtClickTarget = null;
     lastTipData = null;
     emit({ kind: 'escape' });
   }, true);
   window.addEventListener('keyup', (event) => {
-    if (event.key !== 'Shift' || !shiftHeldNow) return;
-    shiftHeldNow = false;
-    syncTipVisibility();
+    if (event.key !== 'Shift') return;
+    syncShiftFromEvent(event);
   }, true);
   globalThis.__bdtSetInspectEnabled = (value) => {
     globalThis.__BDT_INSPECT_ENABLED__ = value === true;
     if (globalThis.__BDT_INSPECT_ENABLED__) {
       ensureObserver();
+      syncProvenanceVisibility();
       return;
     }
+    clearProvenanceState();
     if (observer !== null) observer.disconnect();
     observer = null;
     if (domTimer !== null) {
@@ -1036,6 +1705,7 @@ ${PAGE_DOM_HELPERS_SOURCE}
       hoverEmitTimer = null;
     }
     hoverTarget = null;
+    hoverTextSnapshot = null;
     hoverKey = null;
     lastTipData = null;
     lastHoverSent = null;
@@ -1571,6 +2241,8 @@ export interface InspectorClickSignal {
   element: InspectionElement;
 }
 
+export type InspectorTextNode = PageTextNode;
+
 export interface InspectorHoverSignal {
   kind: 'hover';
   x: number;
@@ -1581,6 +2253,8 @@ export interface InspectorHoverSignal {
   rect: InspectionRect | null;
   ref: PageElementRef | null;
   element: InspectionElement;
+  rawText?: string | null;
+  textNodes?: InspectorTextNode[];
 }
 
 export interface InspectorInteractionSignal {
@@ -1629,6 +2303,11 @@ export interface HoverDataValue {
   framework: 'react' | 'vue';
   path: string;
   value: string;
+}
+
+export interface InspectorCodeSelection {
+  signal: InspectorClickSignal;
+  resolution: ClickResolution;
 }
 
 export interface HoverElementInfo {
@@ -1704,28 +2383,8 @@ export interface HoverTipData {
   rect: InspectionRect | null;
 }
 
-interface RawRecord {
-  [key: string]: unknown;
-}
-
-function asRecord(value: unknown): RawRecord | null {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as RawRecord)
-    : null;
-}
-
-function cleanString(value: unknown, max: number): string | null {
-  if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  return trimmed === '' ? null : trimmed.slice(0, max);
-}
-
 function asArray(value: unknown): unknown[] {
   return Array.isArray(value) ? value : [];
-}
-
-function finiteNumber(value: unknown): number | null {
-  return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
 function parseRect(value: unknown): InspectionRect | null {
@@ -1741,6 +2400,229 @@ function parseRect(value: unknown): InspectionRect | null {
   if (width > 1_000_000 || height > 1_000_000) return null;
   return { x, y, width, height };
 }
+
+interface CdpCodeNode {
+  nodeId?: number;
+  backendNodeId?: number;
+  parentId?: number;
+  nodeType?: number;
+  nodeName?: string;
+  nodeValue?: string;
+  attributes?: string[];
+  childNodeCount?: number;
+  children?: CdpCodeNode[];
+  shadowRoots?: CdpCodeNode[];
+  templateContent?: CdpCodeNode;
+  contentDocument?: CdpCodeNode;
+}
+
+function parseCodeNode(value: unknown, parentFallback: number | null): InspectionCodeTreeNode | null {
+  const record = asRecord(value);
+  if (record === null) return null;
+  const id = finiteNumber(record.nodeId);
+  const nodeType = finiteNumber(record.nodeType);
+  const name = cleanString(record.nodeName, 120);
+  if (id === null || nodeType === null || name === null) return null;
+  const attributes: Array<{ name: string; value: string }> = [];
+  const rawAttributes = asArray(record.attributes);
+  for (let index = 0; index + 1 < rawAttributes.length; index += 2) {
+    const attributeName = rawAttributes[index];
+    const attributeValue = rawAttributes[index + 1];
+    if (typeof attributeName !== 'string') continue;
+    attributes.push({ name: attributeName, value: typeof attributeValue === 'string' ? attributeValue : '' });
+  }
+  const rawChildren = [
+    ...asArray(record.children),
+    ...asArray(record.shadowRoots),
+    ...(asRecord(record.templateContent) === null ? [] : [record.templateContent]),
+    ...(asRecord(record.contentDocument) === null ? [] : [record.contentDocument]),
+  ];
+  const children = rawChildren
+    .map((child) => parseCodeNode(child, id))
+    .filter((child): child is InspectionCodeTreeNode => child !== null);
+  const parentId = finiteNumber(record.parentId) ?? parentFallback;
+  const childNodeCount = Math.max(finiteNumber(record.childNodeCount) ?? 0, children.length);
+  return {
+    id,
+    parentId,
+    nodeType,
+    name,
+    value: typeof record.nodeValue === 'string' ? record.nodeValue : null,
+    attributes,
+    childNodeCount,
+    children,
+  };
+}
+
+function parseCodeRange(value: unknown): InspectionCodeRange | null {
+  const record = asRecord(value);
+  if (record === null) return null;
+  const startLine = finiteNumber(record.startLine);
+  const startColumn = finiteNumber(record.startColumn);
+  const endLine = finiteNumber(record.endLine);
+  const endColumn = finiteNumber(record.endColumn);
+  if (startLine === null || startColumn === null || endLine === null || endColumn === null) return null;
+  return { startLine, startColumn, endLine, endColumn };
+}
+
+function parseCodeCssProperties(value: unknown, styleSheetId: string | null): InspectionCodeCssProperty[] {
+  const record = asRecord(value);
+  if (record === null) return [];
+  const result: InspectionCodeCssProperty[] = [];
+  const seen = new Set<string>();
+  for (const item of [...asArray(record.cssProperties), ...asArray(record.shorthandEntries)]) {
+    const property = asRecord(item);
+    if (property === null) continue;
+    const name = cleanString(property.name, 120);
+    if (name === null) continue;
+    const range = parseCodeRange(property.range);
+    const key = `${name}|${String(range?.startLine)}:${String(range?.startColumn)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push({
+      name,
+      value: typeof property.value === 'string' ? property.value : '',
+      important: property.important === true,
+      implicit: property.implicit === true,
+      disabled: property.disabled === true,
+      styleSheetId,
+      range,
+    });
+  }
+  return result;
+}
+
+function parseCodeCssRules(value: unknown): InspectionCodeCssRule[] {
+  const result: InspectionCodeCssRule[] = [];
+  for (const item of asArray(value)) {
+    const rule = asRecord(item);
+    if (rule === null) continue;
+    const selectors = asRecord(rule.selectorList);
+    const selectorText = cleanString(selectors?.text, 2048);
+    const selectorValues = asArray(selectors?.selectors)
+      .map((selector) => cleanString(asRecord(selector)?.value, 2048))
+      .filter((selector): selector is string => selector !== null);
+    const styleSheetId = cleanString(rule.styleSheetId, 200);
+    const properties = parseCodeCssProperties(rule.style, styleSheetId);
+    result.push({
+      selector: selectorText ?? selectorValues.join(', ') ?? '(selector no disponible)',
+      origin: cleanString(rule.origin, 80) ?? 'regular',
+      url: null,
+      styleSheetId,
+      properties,
+    });
+  }
+  return result;
+}
+
+function parseCodeQuad(value: unknown): InspectionCodeQuad | null {
+  const points = asArray(value)
+    .map((point) => {
+      const record = asRecord(point);
+      const x = finiteNumber(record?.x);
+      const y = finiteNumber(record?.y);
+      return x === null || y === null ? null : { x, y };
+    })
+    .filter((point): point is { x: number; y: number } => point !== null);
+  if (points.length !== 4) return null;
+  const xs = points.map((point) => point.x);
+  const ys = points.map((point) => point.y);
+  const left = Math.min(...xs);
+  const top = Math.min(...ys);
+  return { x: left, y: top, width: Math.max(...xs) - left, height: Math.max(...ys) - top };
+}
+
+function parseCodeBoxModel(value: unknown): InspectionCodeBoxModel | null {
+  const record = asRecord(value);
+  if (record === null) return null;
+  const parse = (input: unknown): InspectionCodeQuad[] =>
+    asArray(input)
+      .map(parseCodeQuad)
+      .filter((quad): quad is InspectionCodeQuad => quad !== null);
+  const content = parse(record.content);
+  const padding = parse(record.padding);
+  const border = parse(record.border);
+  const margin = parse(record.margin);
+  if (content.length === 0 && padding.length === 0 && border.length === 0 && margin.length === 0) return null;
+  return { content, padding, border, margin };
+}
+
+function parseCodeListeners(value: unknown): InspectionCodeListener[] {
+  const result: InspectionCodeListener[] = [];
+  for (const item of asArray(value)) {
+    const listener = asRecord(item);
+    if (listener === null) continue;
+    const type = cleanString(listener.type, 80);
+    if (type === null) continue;
+    result.push({
+      type,
+      useCapture: listener.useCapture === true,
+      passive: listener.passive === true,
+      once: listener.once === true,
+      scriptId: cleanString(listener.scriptId, 80),
+      lineNumber: finiteNumber(listener.lineNumber),
+      columnNumber: finiteNumber(listener.columnNumber),
+      handler: cleanString(asRecord(listener.handler)?.description, 2000),
+      originalHandler: cleanString(asRecord(listener.originalHandler)?.description, 2000),
+    });
+  }
+  return result;
+}
+
+function parseCodeAccessibility(value: unknown): InspectionCodeAccessibilityNode[] {
+  const result: InspectionCodeAccessibilityNode[] = [];
+  for (const item of asArray(value)) {
+    const node = asRecord(item);
+    if (node === null) continue;
+    const id = finiteNumber(node.nodeId);
+    if (id === null) continue;
+    const text = (input: unknown): string | null => {
+      const record = asRecord(input);
+      return cleanString(record?.value, 2000);
+    };
+    result.push({
+      nodeId: id,
+      role: text(node.role),
+      name: text(node.name),
+      value: text(node.value),
+      description: text(node.description),
+    });
+  }
+  return result;
+}
+
+const CODE_REF_FUNCTION = `function () {
+${PAGE_DOM_HELPERS_SOURCE}
+  return __bdtPage.refOf(this);
+}`;
+
+const CODE_JS_PATH_FUNCTION = String.raw`
+function () {
+  try {
+    if (!this || this.nodeType !== 1) return null;
+    const segments = [];
+    let node = this;
+    while (node && node.nodeType === 1) {
+      let segment = node.localName || node.nodeName.toLowerCase();
+      if (node.id) {
+        segment += '#' + node.id;
+      } else {
+        const parent = node.parentElement;
+        if (parent) {
+          const siblings = Array.from(parent.children).filter((child) => child.tagName === node.tagName);
+          if (siblings.length > 1) segment += ':nth-of-type(' + String(siblings.indexOf(node) + 1) + ')';
+        }
+      }
+      segments.unshift(segment);
+      if (node === document.documentElement) break;
+      node = node.parentElement;
+    }
+    return 'document.querySelector(' + JSON.stringify(segments.join(' > ')) + ')';
+  } catch (error) {
+    return null;
+  }
+}
+`;
 
 function parseHoverElement(value: unknown): HoverElementInfo | null {
   const record = asRecord(value);
@@ -1928,6 +2810,10 @@ function parseSignal(raw: string, contextId: number | null): InspectorSignal | n
     submitLike: element.submitLike === true,
   };
   if (record.kind === 'hover') {
+    const textSnapshot = parseTextSnapshot({
+      rawText: element.rawText,
+      textNodes: element.textNodes,
+    });
     return {
       kind: 'hover',
       x: Math.round(x),
@@ -1938,6 +2824,9 @@ function parseSignal(raw: string, contextId: number | null): InspectorSignal | n
       rect: parseRect(record.rect),
       ref: parseElementRef(record.ref),
       element: parsedElement,
+      ...(textSnapshot === null
+        ? {}
+        : { rawText: textSnapshot.rawText, textNodes: textSnapshot.textNodes }),
     };
   }
   if (ref !== null) {
@@ -2051,6 +2940,13 @@ export class ClickInspector {
   private enabled = true;
   private hoverTipPinned = false;
   private shiftHeld = false;
+  private provenanceView: ProvenanceView = {
+    activation: 'shift',
+    overlay: 'both',
+    theme: 'dark',
+    shiftHeld: false,
+    enabled: false,
+  };
   private installed = false;
   private worldSequence = 0;
   private nodeGroupSequence = 0;
@@ -2061,6 +2957,8 @@ export class ClickInspector {
   private readonly mainContexts = new Map<string, number>();
   private primaryContextId: number | null = null;
   private runtimeScriptId: string | null = null;
+  private cssEnabled = false;
+  private forcedPseudoNodeId: number | null = null;
 
   constructor(
     private readonly onSignal: (signal: InspectorSignal) => void,
@@ -2137,7 +3035,9 @@ export class ClickInspector {
         this.shiftHeld ? 'true' : 'false'
       };\n${LISTENER_SOURCE}\nif (globalThis.__bdtSetInspectEnabled) globalThis.__bdtSetInspectEnabled(${
         this.enabled ? 'true' : 'false'
-      });`;
+      });\nif (globalThis.__bdtSetProvenanceView) globalThis.__bdtSetProvenanceView(${JSON.stringify(
+        this.provenanceView,
+      )});`;
       await target.sendCommand('Runtime.evaluate', {
         expression,
         contextId,
@@ -2155,6 +3055,17 @@ export class ClickInspector {
   setEnabled(enabled: boolean): void {
     this.enabled = enabled;
     if (!this.installed) return;
+    if (!enabled) {
+      this.forcedPseudoNodeId = null;
+      const target = this.target;
+      if (target !== null) {
+        void target.sendCommand('DOM.hideHighlight').catch(() => undefined);
+        if (this.cssEnabled) {
+          this.cssEnabled = false;
+          void target.sendCommand('CSS.disable').catch(() => undefined);
+        }
+      }
+    }
     const expression = enabled
       ? 'globalThis.__BDT_INSPECT_ENABLED__ = true; if (globalThis.__bdtSetInspectEnabled) globalThis.__bdtSetInspectEnabled(true);'
       : 'globalThis.__BDT_INSPECT_ENABLED__ = false; if (globalThis.__bdtHoverClear) globalThis.__bdtHoverClear(); if (globalThis.__bdtSetInspectEnabled) globalThis.__bdtSetInspectEnabled(false);';
@@ -2207,10 +3118,46 @@ export class ClickInspector {
 
   setShiftHeld(held: boolean): void {
     this.shiftHeld = held;
+    this.provenanceView.shiftHeld = held;
     if (!this.installed) return;
     const value = held ? 'true' : 'false';
     void this.evaluateInWorlds(
-      `globalThis.__BDT_SHIFT_HELD__ = ${value}; if (globalThis.__bdtHoverTipSync) globalThis.__bdtHoverTipSync();`,
+      `globalThis.__BDT_SHIFT_HELD__ = ${value}; if (globalThis.__bdtHoverTipSync) globalThis.__bdtHoverTipSync(); if (globalThis.__bdtProvenanceSync) globalThis.__bdtProvenanceSync();`,
+    );
+  }
+
+  setProvenanceView(view: ProvenanceView): void {
+    this.provenanceView = { ...view };
+    if (!this.installed) return;
+    void this.evaluateInWorlds(
+      `if (globalThis.__bdtSetProvenanceView) globalThis.__bdtSetProvenanceView(${JSON.stringify(
+        this.provenanceView,
+      )});`,
+    );
+  }
+
+  applyProvenance(segments: readonly ProvenanceTextSegment[]): void {
+    if (!this.installed || !this.enabled) return;
+    void this.evaluateInWorlds(
+      `if (globalThis.__bdtApplyProvenance) globalThis.__bdtApplyProvenance(${JSON.stringify(
+        segments,
+      )});`,
+    );
+  }
+
+  setProvenanceValues(values: readonly ProvenanceValue[]): void {
+    if (!this.installed || !this.enabled) return;
+    void this.evaluateInWorlds(
+      `if (globalThis.__bdtSetProvenanceValues) globalThis.__bdtSetProvenanceValues(${JSON.stringify(
+        values,
+      )});`,
+    );
+  }
+
+  clearProvenance(): void {
+    if (!this.installed) return;
+    void this.evaluateInWorlds(
+      'if (globalThis.__bdtClearProvenance) globalThis.__bdtClearProvenance();',
     );
   }
 
@@ -2321,6 +3268,7 @@ export class ClickInspector {
   async resolveHover(
     signal: InspectorHoverSignal,
     withHandler: boolean,
+    withRuntime = withHandler,
   ): Promise<HoverResolution | null> {
     const target = this.target;
     if (target === null || !this.installed) return null;
@@ -2332,10 +3280,12 @@ export class ClickInspector {
       const info = await this.elementInfo(target, primary);
       if (info === null) return null;
       info.ref = signal.ref;
+      if (withRuntime) {
+        info.runtime = await this.runtimeProvenance(target, primary, nodes.group);
+      }
       if (!withHandler) {
         return { element: info, handler: null, handlerEvent: null, listeners: [] };
       }
-      info.runtime = await this.runtimeProvenance(target, primary, nodes.group);
 
       let listeners: string[] = [];
       let entries: EventListenerEntry[] = [];
@@ -2517,6 +3467,398 @@ export class ClickInspector {
       });
   }
 
+  private codeTarget(): CdpDebugger {
+    const target = this.target;
+    if (!this.enabled || !this.installed || target === null) {
+      throw new Error('Activa la inspección para usar la vista Código.');
+    }
+    return target;
+  }
+
+  private async ensureCodeCss(target: CdpDebugger): Promise<void> {
+    if (this.cssEnabled) return;
+    await target.sendCommand('CSS.enable');
+    this.cssEnabled = true;
+  }
+
+  async codeTree(nodeId?: number): Promise<InspectionCodeTreeResult> {
+    const target = this.codeTarget();
+    if (nodeId === undefined) {
+      const response = (await target.sendCommand('DOM.getDocument', {
+        depth: 2,
+        pierce: true,
+      })) as { root?: unknown };
+      const root = parseCodeNode(response.root, null);
+      return root === null
+        ? { rootId: null, nodes: [] }
+        : { rootId: root.id, nodes: [root] };
+    }
+    await target.sendCommand('DOM.requestChildNodes', { nodeId, depth: 1, pierce: true });
+    const response = (await target.sendCommand('DOM.describeNode', {
+      nodeId,
+      depth: 1,
+      pierce: true,
+    })) as { node?: unknown };
+    const node = parseCodeNode(response.node, null);
+    const children = node?.children.map((child) => ({ ...child, parentId: nodeId })) ?? [];
+    return { rootId: nodeId, nodes: children };
+  }
+
+  async interact(action: 'click' | 'fill', nodeId: number, text?: string): Promise<void> {
+    const target = this.codeTarget();
+    const contextId = this.primaryContextId;
+    if (contextId === null) throw new Error('El documento aún no está disponible.');
+    const resolved = (await target.sendCommand('DOM.resolveNode', {
+      nodeId,
+      executionContextId: contextId,
+    })) as { object?: { objectId?: string } };
+    const objectId = resolved.object?.objectId;
+    if (objectId === undefined) throw new Error('El elemento ya no está en el documento.');
+    try {
+      const response = (await target.sendCommand('Runtime.callFunctionOn', {
+        objectId,
+        functionDeclaration: `function (action) {
+          if (!(this instanceof HTMLElement) || !this.isConnected) return { error: 'detached' };
+          if (this.matches(':disabled')) return { error: 'disabled' };
+          if (action === 'fill' && !((this instanceof HTMLTextAreaElement ||
+              (this instanceof HTMLInputElement && ['text', 'search', 'email', 'url', 'tel', 'password'].includes(this.type))) &&
+              !this.readOnly)) return { error: 'field' };
+          this.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+          const box = this.getBoundingClientRect();
+          const x = Math.round(box.left + box.width / 2);
+          const y = Math.round(box.top + box.height / 2);
+          const hit = this.getRootNode().elementFromPoint(x, y);
+          if (box.width <= 0 || box.height <= 0 || !this.contains(hit)) return { error: 'hidden' };
+          if (action === 'fill') {
+            this.focus({ preventScroll: true });
+            if (this.getRootNode().activeElement !== this) return { error: 'focus' };
+            this.select();
+          }
+          return { x, y };
+        }`,
+        arguments: [{ value: action }],
+        returnByValue: true,
+      })) as { result?: { value?: { x: number; y: number } | { error: string } } };
+      const point = response.result?.value;
+      if (point === undefined) throw new Error('No se pudo comprobar el objetivo en la página.');
+      if ('error' in point) {
+        const reasons: Record<string, string> = {
+          detached: 'El objetivo ya no es un elemento del documento.',
+          disabled: 'El elemento está desactivado.',
+          field: 'El campo no admite edición de texto.',
+          hidden: 'El elemento no es visible o está cubierto. Revisa la vista Aplicación.',
+          focus: 'El campo no pudo recibir el foco.',
+        };
+        throw new Error(reasons[point.error] ?? 'El elemento no admite la acción.');
+      }
+      this.codeTarget();
+      if (action === 'click') {
+        await target.sendCommand('Input.dispatchMouseEvent', {
+          type: 'mousePressed', ...point, button: 'left', clickCount: 1,
+        });
+        await target.sendCommand('Input.dispatchMouseEvent', {
+          type: 'mouseReleased', ...point, button: 'left', clickCount: 1,
+        });
+      } else if (text === '') {
+        const backspace = { key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 };
+        await target.sendCommand('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...backspace });
+        await target.sendCommand('Input.dispatchKeyEvent', { type: 'keyUp', ...backspace });
+      } else {
+        await target.sendCommand('Input.insertText', { text });
+      }
+    } finally {
+      await this.releaseObject(target, objectId);
+    }
+  }
+
+  async codeDetail(nodeId: number): Promise<InspectionCodeDetail> {
+    const target = this.codeTarget();
+    const described = (await target.sendCommand('DOM.describeNode', {
+      nodeId,
+      depth: 0,
+      pierce: true,
+    })) as { node?: CdpCodeNode };
+    const node = described.node;
+    const backendNodeId = node?.backendNodeId ?? null;
+    const resolved = (await target.sendCommand('DOM.resolveNode', {
+      nodeId,
+      objectGroup: 'bdt-code-view',
+    })) as { object?: { objectId?: string } };
+    const objectId = resolved.object?.objectId;
+    try {
+      await this.ensureCodeCss(target);
+      const attempt = async <T>(promise: Promise<T>): Promise<T | null> => {
+        try {
+          return await promise;
+        } catch {
+          return null;
+        }
+      };
+      const [outer, box, matched, computed, listeners, accessibility, path] = await Promise.all([
+        attempt(target.sendCommand('DOM.getOuterHTML', { nodeId })),
+        attempt(target.sendCommand('DOM.getBoxModel', { nodeId })),
+        attempt(target.sendCommand('CSS.getMatchedStylesForNode', { nodeId })),
+        attempt(target.sendCommand('CSS.getComputedStyleForNode', { nodeId })),
+        objectId === undefined
+          ? Promise.resolve(null)
+          : attempt(target.sendCommand('DOMDebugger.getEventListeners', { objectId, depth: 1, pierce: true })),
+        backendNodeId === null
+          ? Promise.resolve(null)
+          : attempt(target.sendCommand('Accessibility.getPartialAXTree', { backendNodeId, fetchRelatives: false })),
+        objectId === undefined
+          ? Promise.resolve(null)
+          : attempt(target.sendCommand('Runtime.callFunctionOn', {
+              objectId,
+              functionDeclaration: CODE_JS_PATH_FUNCTION,
+              returnByValue: true,
+              silent: true,
+            })),
+      ]);
+      const matchedRecord = asRecord(matched);
+      const inheritedRules = asArray(matchedRecord?.inherited).flatMap((entry) =>
+        asArray(asRecord(entry)?.matchedCSSRules),
+      );
+      const computedStyles = asArray(asRecord(computed)?.computedStyle)
+        .map((entry) => {
+          const style = asRecord(entry);
+          const name = cleanString(style?.name, 120);
+          const value = typeof style?.value === 'string' ? style.value : null;
+          return name === null || value === null ? null : { name, value };
+        })
+        .filter((style): style is { name: string; value: string } => style !== null);
+      const pathValue = cleanString(asRecord(asRecord(path)?.result)?.value, 4096);
+      return {
+        outerHTML: cleanString(asRecord(outer)?.outerHTML, 4_000_000),
+        jsPath: pathValue,
+        boxModel: parseCodeBoxModel(box),
+        matchedRules: [
+          ...parseCodeCssRules(matchedRecord?.matchedCSSRules),
+          ...parseCodeCssRules(inheritedRules),
+        ],
+        computedStyles,
+        listeners: parseCodeListeners(asRecord(listeners)?.listeners),
+        accessibility: parseCodeAccessibility(asRecord(accessibility)?.nodes),
+      };
+    } finally {
+      if (objectId !== undefined) await this.releaseObject(target, objectId);
+    }
+  }
+
+  async inspectCodeNode(nodeId: number): Promise<InspectorCodeSelection> {
+    const target = this.codeTarget();
+    const group = 'bdt-code-selection';
+    try {
+      const resolved = (await target.sendCommand('DOM.resolveNode', {
+        nodeId,
+        objectGroup: group,
+      })) as { object?: { objectId?: string } };
+      const objectId = resolved.object?.objectId;
+      if (objectId === undefined) throw new Error('El nodo del DOM ya no existe.');
+      const refResponse = (await target.sendCommand('Runtime.callFunctionOn', {
+        objectId,
+        functionDeclaration: CODE_REF_FUNCTION,
+        returnByValue: true,
+        silent: true,
+      })) as { result?: { value?: unknown } };
+      const ref = parseElementRef(refResponse.result?.value);
+      const info = await this.elementInfo(target, objectId);
+      if (ref === null || info === null) {
+        throw new Error('Selecciona un elemento HTML para ver su evidencia.');
+      }
+      const element: InspectionElement = {
+        tag: info.tag,
+        text: cleanString(info.text, 120),
+        role: ref.role,
+        ariaLabel: ref.ariaLabel,
+        inputType: ref.inputType,
+        submitLike: false,
+        key: ref.key,
+        selector: ref.selector,
+        kind: ref.kind,
+        href: ref.href,
+        formAction: ref.formAction,
+        formMethod: ref.formMethod,
+        formKey: ref.formKey,
+      };
+      const kind = isSubmitLike(element) ? 'submit' : 'click';
+      const handler = await this.findHandler(target, [objectId], kind);
+      const resolution: ClickResolution = {
+        handler,
+        elementInfo: projectElementInfo(info),
+      };
+      const now = Date.now();
+      return {
+        resolution,
+        signal: {
+          kind,
+          x: Math.round(info.rect.x + info.rect.width / 2),
+          y: Math.round(info.rect.y + info.rect.height / 2),
+          docX: Math.round(info.rect.x + info.rect.width / 2),
+          docY: Math.round(info.rect.y + info.rect.height / 2),
+          contextId: null,
+          at: now,
+          ref,
+          submitter: ref,
+          element,
+        },
+      };
+    } finally {
+      await this.releaseGroup(target, group);
+    }
+  }
+
+  async codeCommand(command: InspectionCodeCommand): Promise<void> {
+    const target = this.codeTarget();
+    const requireNode = (): number => {
+      if (command.nodeId === undefined) throw new Error('Selecciona un nodo del DOM.');
+      return command.nodeId;
+    };
+    const requireText = (value: string | undefined, label: string): string => {
+      if (value === undefined) throw new Error(`Falta ${label}.`);
+      return value;
+    };
+    let changed = false;
+    switch (command.action) {
+      case 'highlight':
+        await target.sendCommand('Overlay.enable');
+        await target.sendCommand('DOM.highlightNode', {
+          nodeId: requireNode(),
+          highlightConfig: {
+            showInfo: true,
+            showStyles: true,
+            showRulers: true,
+            showExtensionLines: true,
+            contentColor: { r: 88, g: 166, b: 255, a: 0.2 },
+            paddingColor: { r: 188, g: 140, b: 255, a: 0.2 },
+            borderColor: { r: 63, g: 185, b: 80, a: 0.35 },
+            marginColor: { r: 210, g: 153, b: 34, a: 0.2 },
+            displayName: 'Elemento inspeccionado',
+          },
+        });
+        break;
+      case 'clear-highlight':
+        await target.sendCommand('DOM.hideHighlight');
+        await target.sendCommand('Overlay.disable');
+        break;
+      case 'scroll':
+        await target.sendCommand('DOM.scrollIntoViewIfNeeded', { nodeId: requireNode() });
+        break;
+      case 'edit-attribute':
+        await target.sendCommand('DOM.setAttributeValue', {
+          nodeId: requireNode(),
+          name: requireText(command.name, 'el nombre del atributo'),
+          value: requireText(command.value, 'el valor del atributo'),
+        });
+        changed = true;
+        break;
+      case 'edit-text':
+        await target.sendCommand('DOM.setNodeValue', {
+          nodeId: requireNode(),
+          value: requireText(command.value, 'el texto'),
+        });
+        changed = true;
+        break;
+      case 'edit-html':
+        await target.sendCommand('DOM.setOuterHTML', {
+          nodeId: requireNode(),
+          outerHTML: requireText(command.html, 'el HTML'),
+        });
+        changed = true;
+        break;
+      case 'set-style-property': {
+        if (command.styleSheetId === undefined || command.range === undefined) {
+          throw new Error('La regla CSS no permite editar esta propiedad.');
+        }
+        await this.ensureCodeCss(target);
+        await target.sendCommand('CSS.setPropertyText', {
+          styleSheetId: command.styleSheetId,
+          range: command.range,
+          propertyName: requireText(command.name, 'la propiedad CSS'),
+          value: requireText(command.value, 'el valor CSS'),
+        });
+        changed = true;
+        break;
+      }
+      case 'toggle-hidden': {
+        const nodeId = requireNode();
+        const response = (await target.sendCommand('DOM.getAttributes', { nodeId })) as { attributes?: string[] };
+        const attributes = response.attributes ?? [];
+        let style = '';
+        for (let index = 0; index + 1 < attributes.length; index += 2) {
+          if (attributes[index] === 'style') style = attributes[index + 1] ?? '';
+        }
+        const hidden = /(^|;)\s*display\s*:\s*none\s*(?:!important)?\s*(?=;|$)/i.test(style);
+        const declarations = style.split(';').filter((part) =>
+          hidden ? !/^\s*display\s*:\s*none/i.test(part) : !/^\s*display\s*:/i.test(part),
+        );
+        const kept = declarations.join(';').trim();
+        const nextStyle = hidden
+          ? kept
+          : `${kept}${kept === '' ? '' : ';'}display: none;`;
+        await target.sendCommand('DOM.setAttributeValue', { nodeId, name: 'style', value: nextStyle });
+        changed = true;
+        break;
+      }
+      case 'remove':
+        await target.sendCommand('DOM.removeNode', { nodeId: requireNode() });
+        changed = true;
+        break;
+      case 'duplicate': {
+        const nodeId = requireNode();
+        const resolved = (await target.sendCommand('DOM.resolveNode', {
+          nodeId,
+          objectGroup: 'bdt-code-view',
+        })) as { object?: { objectId?: string } };
+        if (resolved.object?.objectId === undefined) throw new Error('No se pudo resolver el nodo.');
+        try {
+          await target.sendCommand('Runtime.callFunctionOn', {
+            objectId: resolved.object.objectId,
+            functionDeclaration: String.raw`function () {
+              if (!this.parentNode) return false;
+              const clone = this.cloneNode(true);
+              this.parentNode.insertBefore(clone, this.nextSibling);
+              return true;
+            }`,
+            returnByValue: true,
+            silent: true,
+          });
+        } finally {
+          await this.releaseObject(target, resolved.object.objectId);
+        }
+        changed = true;
+        break;
+      }
+      case 'move':
+        if (command.parentId === undefined) throw new Error('Indica el nodo padre de destino.');
+        await target.sendCommand('DOM.moveTo', {
+          nodeId: requireNode(),
+          newParentId: command.parentId,
+          ...(command.beforeId === undefined || command.beforeId === null
+            ? {}
+            : { insertBeforeNodeId: command.beforeId }),
+        });
+        changed = true;
+        break;
+      case 'force-state': {
+        const nodeId = requireNode();
+        await this.ensureCodeCss(target);
+        if (this.forcedPseudoNodeId !== null && this.forcedPseudoNodeId !== nodeId) {
+          await target.sendCommand('CSS.forcePseudoState', {
+            nodeId: this.forcedPseudoNodeId,
+            forcedPseudoClasses: [],
+          }).catch(() => undefined);
+        }
+        await target.sendCommand('CSS.forcePseudoState', {
+          nodeId,
+          forcedPseudoClasses: command.state === undefined || command.state === null ? [] : [command.state],
+        });
+        this.forcedPseudoNodeId = command.state === undefined || command.state === null ? null : nodeId;
+        break;
+      }
+    }
+    if (changed) this.onSignal({ kind: 'dom-changed' });
+  }
+
   refreshHover(): void {
     if (!this.enabled) return;
     const target = this.target;
@@ -2665,6 +4007,7 @@ export class ClickInspector {
       column: location.column,
       origin: 'stack',
       code: location.code,
+      confidence: 'heuristic',
     };
   }
 
@@ -2701,6 +4044,12 @@ export class ClickInspector {
       } catch {
         // The debugger is already gone.
       }
+    }
+    if (target !== null) {
+      void this.evaluateInWorlds(
+        'if (globalThis.__bdtDestroyInspector) globalThis.__bdtDestroyInspector();',
+        new Set(this.worldContexts),
+      );
     }
     this.target = null;
     this.installed = false;
@@ -2819,6 +4168,17 @@ export class ClickInspector {
       objectGroup: group,
     })) as { object?: { objectId?: string } };
     return resolved.object?.objectId ?? null;
+  }
+
+  private async releaseObject(target: CdpDebugger, objectId: string): Promise<void> {
+    try {
+      await target.sendCommand('Runtime.releaseObject', { objectId });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!message.includes(CANCELLED_ERROR)) {
+        this.log.debug('No se pudo liberar el objeto del inspector', { message });
+      }
+    }
   }
 
   private async releaseGroup(target: CdpDebugger, group: string): Promise<void> {

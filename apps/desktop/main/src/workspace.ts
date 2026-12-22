@@ -36,7 +36,7 @@ export class WorkspaceService {
   private filePaths: string[] | null = null;
 
   constructor(
-    private readonly onChange: () => void,
+    private readonly onChange: (changes: ReadonlySet<string> | null) => void,
     private readonly log: Logger = createLogger('workspace'),
   ) {}
 
@@ -66,16 +66,24 @@ export class WorkspaceService {
       debounceTimer: null,
     };
 
-    watcher.on('all', () => {
+    let changes: Set<string> | null = new Set();
+    watcher.on('all', (event, file) => {
       if (this.current !== openWorkspace) return;
-      this.builtTree = null;
-      this.filePaths = null;
+      if (event === 'addDir' || event === 'unlinkDir') changes = null;
+      else changes?.add(path.basename(file));
+      // El árbol solo contiene nombres y rutas. Editar el contenido no cambia su estructura.
+      if (event !== 'change') {
+        this.builtTree = null;
+        this.filePaths = null;
+      }
       if (openWorkspace.debounceTimer !== null) {
         clearTimeout(openWorkspace.debounceTimer);
       }
       openWorkspace.debounceTimer = setTimeout(() => {
         openWorkspace.debounceTimer = null;
-        this.onChange();
+        const batch = changes;
+        changes = new Set();
+        this.onChange(batch);
       }, 200);
     });
 
@@ -88,13 +96,17 @@ export class WorkspaceService {
     this.closeCurrent();
     this.current = openWorkspace;
     this.log.info('Espacio de trabajo abierto', { root: scope.rootReal });
-    this.onChange();
+    this.onChange(null);
 
     return this.snapshot(openWorkspace);
   }
 
   getSnapshot(): WorkspaceSnapshot | null {
     return this.current ? this.snapshot(this.current) : null;
+  }
+
+  getWorkspaceId(): string | null {
+    return this.current?.info.id ?? null;
   }
 
   getRootPath(): string | null {

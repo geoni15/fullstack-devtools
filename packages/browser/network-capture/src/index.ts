@@ -1,6 +1,11 @@
 export { classifyUrl, normalizeOrigin, type ClassificationTargets } from './classify';
 export { isSensitiveHeader, maskHeaders, maskUrl } from './headers';
-export { findJsonTextMatches, type JsonDataHint, type JsonTextMatch } from './json-provenance';
+export {
+  findJsonTextMatches,
+  jsonMatchConfidence,
+  type JsonDataHint,
+  type JsonTextMatch,
+} from './json-provenance';
 export { sanitizeJsonBody } from './json-body';
 export {
   normalizeInitiator,

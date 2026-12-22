@@ -22,7 +22,7 @@ export function CodeLink({ file, line, endLine = null, label, className, title }
     <button
       type="button"
       className={className === undefined ? 'code-link' : `code-link ${className}`}
-      title={title ?? 'Abrir en el editor y marcar la función'}
+      title={title ?? `Abrir ${file} en la línea ${String(line)}`}
       onClick={() => {
         void revealCode(file, line, endLine);
       }}

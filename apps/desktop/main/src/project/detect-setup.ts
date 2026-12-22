@@ -2,6 +2,8 @@ import { readdir, readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import type { DetectedAppSetup, ProjectSetupDetection } from '@bdt/protocol';
 import { isIgnoredName } from '../config';
+import { toPosixPath } from '../fs/posix';
+import { tokenizeCommand } from '../process/launch-command';
 
 interface Manifest {
   dirAbs: string;
@@ -117,10 +119,6 @@ const CONFIG_FILE =
 const NON_RUN_SCRIPT =
   /^(?:build|test|lint|format|typecheck|verify|package|prepare|postinstall|preinstall|prepublish)/i;
 
-function manifestDir(relative: string): string {
-  return relative === '' ? '.' : relative.split(path.sep).join('/');
-}
-
 async function collectManifests(root: string): Promise<Manifest[]> {
   const manifests: Manifest[] = [];
   const pending: string[] = [root];
@@ -175,7 +173,7 @@ async function collectManifests(root: string): Promise<Manifest[]> {
       }
       manifests.push({
         dirAbs: directory,
-        dirRel: manifestDir(path.relative(root, directory)),
+        dirRel: toPosixPath(path.relative(root, directory)) || '.',
         name: typeof record.name === 'string' ? record.name : null,
         scripts,
         deps,
@@ -269,41 +267,6 @@ function chooseScript(
   return null;
 }
 
-function tokenize(command: string): string[] {
-  const tokens: string[] = [];
-  let current = '';
-  let started = false;
-  let quote: '"' | "'" | null = null;
-  for (const character of command) {
-    if (quote !== null) {
-      if (character === quote) {
-        quote = null;
-      } else {
-        current += character;
-      }
-      started = true;
-      continue;
-    }
-    if (character === '"' || character === "'") {
-      quote = character;
-      started = true;
-      continue;
-    }
-    if (/\s/.test(character)) {
-      if (started) {
-        tokens.push(current);
-        current = '';
-        started = false;
-      }
-      continue;
-    }
-    current += character;
-    started = true;
-  }
-  if (started) tokens.push(current);
-  return tokens;
-}
-
 function quoteArgument(value: string): string {
   return /\s/.test(value) ? `"${value.replace(/"/g, '')}"` : value;
 }
@@ -315,7 +278,7 @@ interface DerivedCommand {
 
 function deriveBackendCommand(scriptCommand: string | null): DerivedCommand {
   if (scriptCommand === null) return { command: null, entry: null };
-  const tokens = tokenize(scriptCommand);
+  const tokens = tokenizeCommand(scriptCommand, 'lenient');
   const runnerIndex = tokens.findIndex((token) =>
     NODE_RUNNERS.has(
       path

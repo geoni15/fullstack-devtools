@@ -8,6 +8,15 @@ import type {
   ProjectSetupDetection,
   SecurityScanReport,
 } from './browser';
+import type { FlowJsonState, FlowMapState, FlowRequestState } from './flow';
+import type {
+  ShellPreferences,
+  ShellState,
+  ShellToolId,
+  ShellToolState,
+  ShellView,
+} from './shell';
+import type { MapToolCommand, MapToolState } from './map-tools';
 
 export interface IpcError {
   code: string;
@@ -91,6 +100,10 @@ export interface StoredLaunchSetup {
 }
 
 export interface BdtApi {
+  getMcpEnabled(): Promise<IpcResult<boolean>>;
+  setMcpEnabled(enabled: boolean): Promise<IpcResult<boolean>>;
+  onMcpEnabled(listener: (enabled: boolean) => void): () => void;
+  onMcpActivity(listener: (activity: string) => void): () => void;
   openWorkspace(): Promise<IpcResult<WorkspaceSnapshot | null>>;
   getState(): Promise<IpcResult<WorkspaceSnapshot | null>>;
   readFile(path: string): Promise<IpcResult<FileContent>>;
@@ -105,10 +118,25 @@ export interface BdtApi {
   disconnectBrowser(): Promise<IpcResult<BrowserState>>;
   reloadBrowser(): Promise<IpcResult<void>>;
   setBrowserBounds(bounds: BrowserBounds): Promise<IpcResult<void>>;
+  setMapBounds(bounds: BrowserBounds): Promise<IpcResult<void>>;
   setBrowserInspection(enabled: boolean): Promise<IpcResult<BrowserState>>;
   focusBrowserWindow(): Promise<IpcResult<void>>;
   getBrowserSnapshot(): Promise<IpcResult<BrowserSnapshot>>;
   clearBrowserRequests(): Promise<IpcResult<BrowserState>>;
   scanBrowserSecurity(): Promise<IpcResult<SecurityScanReport>>;
   onBrowserEvent(listener: (event: BrowserEvent) => void): () => void;
+  getShellState(): Promise<IpcResult<ShellState>>;
+  setShellPreferences(preferences: ShellPreferences): Promise<IpcResult<ShellState>>;
+  setShellTool(id: ShellToolId, state: ShellToolState): Promise<IpcResult<ShellState>>;
+  detachShellTool(id: ShellToolId): Promise<IpcResult<ShellState>>;
+  attachShellTool(id: ShellToolId): Promise<IpcResult<ShellState>>;
+  setShellView(view: ShellView): Promise<IpcResult<ShellState>>;
+  onShellState(listener: (state: ShellState) => void): () => void;
+  onShellToolClosed(listener: (id: ShellToolId) => void): () => void;
+  onMapData(listener: (state: FlowMapState) => void): () => void;
+  onMapJsonData(listener: (state: FlowJsonState) => void): () => void;
+  onMapRequestData(listener: (state: FlowRequestState) => void): () => void;
+  readyMapTools(): Promise<IpcResult<void>>;
+  sendMapToolCommand(command: MapToolCommand): Promise<IpcResult<void>>;
+  onMapToolState(listener: (state: MapToolState) => void): () => void;
 }

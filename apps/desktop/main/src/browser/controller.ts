@@ -3,17 +3,24 @@ import { fileURLToPath } from 'node:url';
 import { BrowserWindow, WebContentsView, type WebContents } from 'electron';
 import {
   BdtError,
+  BROWSER_BOUNDS_SCHEMA,
   BROWSER_CHROME_CHANNELS,
+  BROWSER_PANEL_CHANNELS,
   CODE_LOCATION_REQUEST_SCHEMA,
+  SHELL_CHANNELS,
+  DEFAULT_SHELL_STATE,
   ERROR_CODES,
   IPC_CHANNELS,
   INSPECTION_MODES,
+  emptySecurityReport,
   elementSelectorLabel,
   elementSizeLabel,
   elementStyleGroups,
   handlerLabel,
   handlerProfileTags,
   requestStatusView,
+  sameSourceLocation,
+  stripQuery,
   type ActivityCategory,
   type ActivityEvent,
   type ActivityTone,
@@ -24,6 +31,7 @@ import {
   type BrowserSnapshot,
   type BrowserState,
   type BrowserTargetsRequest,
+  type CapturedBody,
   type CapturedRequest,
   type CodeLocation,
   type CodeLocationRequest,
@@ -34,12 +42,14 @@ import {
   type FlowJsonMovement,
   type FlowJsonState,
   type FlowMapState,
-  type FlowRequestDetail,
   type FlowRequestState,
   type FlowSqlCaptureState,
   type InspectionBackend,
   type InspectionCard,
   type InspectionCodeBlock,
+  type InspectionCodeCommand,
+  type InspectionCodeDetail,
+  type InspectionCodeTreeResult,
   type InspectionCorrelation,
   type InspectionElement,
   type InspectionExecution,
@@ -51,12 +61,21 @@ import {
   type InspectionRuntime,
   type InspectionSqlQuery,
   type InspectionSqlResult,
+  type ProvenanceTextSegment,
+  type ProvenanceValue,
   type RequestInitiator,
   type SecurityScanReport,
+  type ShellPreferences,
+  type ShellState,
+  type ShellToolId,
+  type ShellToolState,
+  type ShellView,
+  type UiTheme,
 } from '@bdt/protocol';
 import {
   RequestBuffer,
   findJsonTextMatches,
+  jsonMatchConfidence,
   maskUrl,
   sanitizeJsonBody,
   type JsonTextMatch,
@@ -65,13 +84,18 @@ import {
 import type { StaticRoute } from '@bdt/routes-index';
 import { analyzeSql } from '@bdt/sql-analyzer';
 import { createRootScope, type RootScope } from '../fs/root-guard';
+import { toPosixPath } from '../fs/posix';
 import { normalizeCodeLocation } from '../code-location';
 import type { Logger } from '../logger';
+import type { MapToolBridge } from '../map-tool-bridge';
 import { AppLauncher, findFreeLoopbackPort, isUrlReachable } from '../process/app-launcher';
 import { parseAppLaunch, type LaunchProgram } from '../process/launch-command';
 import { hardenSession } from '../security';
+import { cloneInspectionSqlResult } from './sql-result';
+import { applyWindowControlsOverlay, windowFrameOptions } from '../window-frame';
 import {
   ClickInspector,
+  type ClickResolution,
   type HoverElementInfo,
   type HoverResolution,
   type HoverTipCode,
@@ -81,6 +105,7 @@ import {
   type InspectorClickSignal,
   type InspectorHoverSignal,
   type InspectorRevealSignal,
+  type InspectorTextNode,
   type InspectorSignal,
 } from './click-inspector';
 import { databaseHintLabel, pickDatabaseHint } from './database-hints';
@@ -99,16 +124,17 @@ import {
   type PageControl,
   type PageElementRef,
 } from './page-inventory';
-import { BackendRouteIndex, type DatabaseHint } from './routes';
+import { BackendRouteIndex, isRouteSource, type DatabaseHint } from './routes';
 import { SecurityScanner } from './security-scan';
 import { readCodeBlock } from './source-snippet';
 import type { CapturedSqlExecution, SqlCaptureInfo } from './sql-capture';
-import type {
-  RuntimeDataInfo,
-  RuntimeFunctionInfo,
-  RuntimeProvenance,
-  RuntimeRenderInfo,
-  RuntimeRequestInfo,
+import {
+  buildProvenanceValues,
+  type RuntimeDataInfo,
+  type RuntimeFunctionInfo,
+  type RuntimeProvenance,
+  type RuntimeRenderInfo,
+  type RuntimeRequestInfo,
 } from './runtime-provenance';
 import { RuntimeHandlerLedger } from './runtime-handler-ledger';
 import { RuntimeLinkLedger, type RuntimeLinkBasis } from './runtime-link-ledger';
@@ -222,6 +248,7 @@ interface PendingRequest {
 
 interface InspectionSession {
   id: string;
+  source: 'page' | 'code';
   clickedAt: number;
   card: InspectionCard;
   requests: Map<string, InspectionRequest>;
@@ -245,15 +272,25 @@ export interface BrowserControllerOptions {
   chromePreloadPath: string;
   panelPreloadPath: string;
   unifiedPreloadPath: string;
+  broadcastBrowserEvent?(event: BrowserEvent): void;
+  setShellView?(view: ShellView): void;
+  setShellPreferences?(preferences: ShellPreferences): void;
+  getShellState?(): ShellState | null;
+  setShellTool?(id: ShellToolId, state: ShellToolState): void;
+  onMapClosed?(): void;
+  onInspectorClosed?(): void;
+  onMapReady?(sender: WebContents): void;
+  mapTools: MapToolBridge;
 }
 
 const PARTITION = 'bdt-inspector';
+const CHROME_PARTITION = 'bdt-chrome';
 const FLUSH_INTERVAL_MS = 150;
 const CDP_COMMAND_TIMEOUT_MS = 5000;
-const CHROME_HEIGHT = 64;
-const PANEL_WIDTH = 430;
-const MIN_PANEL_WIDTH = 300;
-const MIN_HOST_WIDTH_FOR_PANEL = 640;
+const CHROME_HEIGHT = 40;
+const MIN_PANEL_WIDTH = 160;
+const MAX_PANEL_WIDTH = 1200;
+const MIN_PAGE_WIDTH = 240;
 const INSPECTION_WINDOW_MS = 3000;
 const INSPECTION_LEEWAY_MS = 150;
 const HOVER_RESOLUTION_TTL_MS = 1000;
@@ -430,11 +467,6 @@ function shorten(value: string, max: number): string {
   return value.length > max ? value.slice(0, max) : value;
 }
 
-function stripQuery(value: string): string {
-  const index = value.indexOf('?');
-  return index === -1 ? value : value.slice(0, index);
-}
-
 function normalizedSourceText(value: string | null): string {
   return value === null ? '' : value.replace(/[^a-z0-9]/gi, '').toLowerCase();
 }
@@ -470,6 +502,8 @@ function durationLabel(durationMs: number | null): string {
 function sameProgram(first: LaunchProgram, second: LaunchProgram): boolean {
   if (first.kind === 'node' && second.kind === 'node') {
     return (
+      first.node.executable === second.node.executable &&
+      (first.node.nodeOptions ?? []).join('\0') === (second.node.nodeOptions ?? []).join('\0') &&
       first.node.entryPath === second.node.entryPath &&
       first.node.cwdPath === second.node.cwdPath &&
       first.node.args.join('\0') === second.node.args.join('\0')
@@ -555,6 +589,210 @@ interface HoverTextProvenance {
   route: StaticRoute | null;
   database: DatabaseHint | null;
   runtime: RuntimeLink | null;
+}
+
+interface ProvenanceInterval {
+  start: number;
+  end: number;
+  kind: ProvenanceTextSegment['kind'];
+  label: string;
+  confidence: ProvenanceTextSegment['confidence'];
+  note: string | null;
+  priority: number;
+  source: string;
+}
+
+function addProvenanceOccurrences(
+  intervals: ProvenanceInterval[],
+  text: string,
+  value: string,
+  entry: Omit<ProvenanceInterval, 'start' | 'end'>,
+): void {
+  if (value === '') return;
+  let from = 0;
+  while (from <= text.length - value.length) {
+    const index = text.indexOf(value, from);
+    if (index < 0) break;
+    from = index + 1;
+    const end = index + value.length;
+    if (index > 0 || end < text.length) {
+      const before = index > 0 ? text.charAt(index - 1) : '';
+      const after = end < text.length ? text.charAt(end) : '';
+      const first = value.charAt(0);
+      const last = value.charAt(value.length - 1);
+      if (/[\p{L}\p{N}_]/u.test(before) && /[\p{L}\p{N}_]/u.test(first)) continue;
+      if (/[\p{L}\p{N}_]/u.test(after) && /[\p{L}\p{N}_]/u.test(last)) continue;
+    }
+    intervals.push({ ...entry, start: index, end });
+  }
+}
+
+function resolveProvenanceIntervals(
+  text: string,
+  intervals: ProvenanceInterval[],
+  frontendEvidence: boolean,
+): ProvenanceInterval[] {
+  if (text.trim() === '') return [];
+  const boundaries = new Set([0, text.length]);
+  for (const interval of intervals) {
+    boundaries.add(Math.max(0, Math.min(text.length, interval.start)));
+    boundaries.add(Math.max(0, Math.min(text.length, interval.end)));
+  }
+  const points = [...boundaries].sort((left, right) => left - right);
+  const resolved: ProvenanceInterval[] = [];
+  for (let index = 0; index < points.length - 1; index += 1) {
+    const start = points[index];
+    const end = points[index + 1];
+    if (
+      start === undefined ||
+      end === undefined ||
+      end <= start ||
+      text.slice(start, end).trim() === ''
+    ) {
+      continue;
+    }
+    const covering = intervals.filter((interval) => interval.start <= start && interval.end >= end);
+    let chosen: ProvenanceInterval | null = null;
+    if (covering.length > 0) {
+      const bestPriority = Math.max(...covering.map((interval) => interval.priority));
+      const best = covering.filter((interval) => interval.priority === bestPriority);
+      const direct = best.filter((interval) => interval.confidence === 'direct');
+      const ranked = direct.length > 0 ? direct : best;
+      const sources = new Set(ranked.map((interval) => interval.source));
+      const kinds = new Set(ranked.map((interval) => interval.kind));
+      chosen =
+        sources.size > 1 || kinds.size > 1
+          ? {
+              start,
+              end,
+              kind: 'unknown',
+              label: 'Sin procedencia',
+              confidence: 'heuristic',
+              note: 'Conflicto de procedencia',
+              priority: bestPriority,
+              source: 'conflict',
+            }
+          : { ...(ranked[0] as ProvenanceInterval), start, end };
+    } else if (frontendEvidence) {
+      chosen = {
+        start,
+        end,
+        kind: 'frontend',
+        label: 'Frontend',
+        confidence: 'heuristic',
+        note: 'Literal renderizado por frontend',
+        priority: 0,
+        source: 'frontend',
+      };
+    }
+    if (chosen === null) continue;
+    const previous = resolved[resolved.length - 1];
+    if (
+      previous !== undefined &&
+      previous.end === start &&
+      previous.kind === chosen.kind &&
+      previous.confidence === chosen.confidence &&
+      previous.label === chosen.label &&
+      previous.note === chosen.note
+    ) {
+      previous.end = end;
+    } else {
+      resolved.push(chosen);
+    }
+  }
+  return resolved;
+}
+
+function provenanceSegmentsFromText(
+  rawText: string,
+  textNodes: readonly InspectorTextNode[],
+  intervals: readonly ProvenanceInterval[],
+): ProvenanceTextSegment[] {
+  const segments: ProvenanceTextSegment[] = [];
+  let offset = 0;
+  for (const node of textNodes) {
+    if (node.startOffset !== 0 || node.endOffset !== node.text.length) return [];
+    const nodeStart = offset;
+    const nodeEnd = offset + node.text.length;
+    offset = nodeEnd;
+    for (const interval of intervals) {
+      const start = Math.max(nodeStart, interval.start);
+      const end = Math.min(nodeEnd, interval.end);
+      if (end <= start) continue;
+      const segment: ProvenanceTextSegment = {
+        nodeIndex: node.nodeIndex,
+        startOffset: start - nodeStart,
+        endOffset: end - nodeStart,
+        kind: interval.kind,
+        label: interval.label,
+        confidence: interval.confidence,
+        note: interval.note,
+      };
+      const previous = segments[segments.length - 1];
+      if (
+        previous !== undefined &&
+        previous.nodeIndex === segment.nodeIndex &&
+        previous.endOffset === segment.startOffset &&
+        previous.kind === segment.kind &&
+        previous.confidence === segment.confidence &&
+        previous.label === segment.label &&
+        previous.note === segment.note
+      ) {
+        previous.endOffset = segment.endOffset;
+      } else {
+        segments.push(segment);
+      }
+    }
+  }
+  return offset === rawText.length ? segments : [];
+}
+
+function provenanceValuesFromJsonBody(body: CapturedBody, requestId: string): ProvenanceValue[] {
+  if (body.truncated) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body.text) as unknown;
+  } catch {
+    return [];
+  }
+  const values = new Map<string, ProvenanceValue>();
+  const stack: Array<{ value: unknown; path: string }> = [{ value: parsed, path: '$' }];
+  const seen = new WeakSet<object>();
+  while (stack.length > 0) {
+    const entry = stack.pop();
+    if (entry === undefined) continue;
+    const value = entry.value;
+    if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+      const text = String(value).trim();
+      if (text === '') continue;
+      values.set(text, {
+        value: text,
+        kind: 'json',
+        label: 'JSON',
+        confidence: 'heuristic',
+        requestKey: requestId,
+        jsonPath: entry.path,
+        note: 'Coincidencia global por contenido',
+      });
+      continue;
+    }
+    if (value === null || typeof value !== 'object' || seen.has(value)) continue;
+    seen.add(value);
+    if (Array.isArray(value)) {
+      for (let index = value.length - 1; index >= 0; index -= 1) {
+        stack.push({ value: value[index], path: `${entry.path}[${String(index)}]` });
+      }
+      continue;
+    }
+    const record = value as Record<string, unknown>;
+    for (const key of Object.keys(record).reverse()) {
+      const childPath = /^[A-Za-z_$][\w$]*$/.test(key)
+        ? `${entry.path}.${key}`
+        : `${entry.path}[${JSON.stringify(key)}]`;
+      stack.push({ value: record[key], path: childPath });
+    }
+  }
+  return [...values.values()];
 }
 
 interface HoverSqlEntry {
@@ -785,11 +1023,16 @@ const OFF_RUNTIME: InspectionRuntime = { status: 'off', port: null, message: nul
 export class BrowserController {
   private window: BrowserWindow | null = null;
   private chromeWindow: BrowserWindow | null = null;
-  private chromeReady = false;
+  private chromeView: WebContentsView | null = null;
+  private readonly chromeReady = new Set<WebContents>();
   private view: WebContentsView | null = null;
   private buffer: RequestBuffer | null = null;
   private state: BrowserState;
   private bounds: BrowserBounds = { x: 0, y: 0, width: 0, height: 0, visible: false };
+  private mapBounds: BrowserBounds = { x: 0, y: 0, width: 0, height: 0, visible: false };
+  private mapEmbeddedHidden = true;
+  private theme: UiTheme = 'dark';
+  private preferences: ShellPreferences = structuredClone(DEFAULT_SHELL_STATE.preferences);
   private readonly pending = new Map<string, PendingRequest>();
   private readonly redirects = new Map<string, number>();
   private readonly dirty = new Set<string>();
@@ -799,6 +1042,10 @@ export class BrowserController {
   private inspectionEnabled = true;
   private hoverTipPinned = false;
   private hoverTipFrozen = false;
+  private pendingMapCloseAction: 'disconnect' | 'quit' | 'window-close' | 'inspector-close' | null =
+    null;
+  private pendingCloseCompletion: (() => void) | null = null;
+  private readonly ctrlPressedAt = new Map<WebContents, number>();
   private shiftHeld = false;
   private readonly shiftTracked = new WeakSet<WebContents>();
   private inspectionMode: InspectionMode = 'html';
@@ -811,9 +1058,14 @@ export class BrowserController {
     string,
     { at: number; value: HoverTextProvenance }
   >();
+  private readonly provenanceValues = new Map<string, ProvenanceValue>();
+  private readonly jsonProvenanceValues = new Map<string, ProvenanceValue>();
+  private readonly jsonProvenanceCache = new WeakMap<CapturedBody, ProvenanceValue[]>();
+  private jsonProvenanceDirty = true;
   private hoverResolutionCache: {
     key: string;
     mode: InspectionMode;
+    rawText: string | undefined;
     at: number;
     value: HoverResolution;
   } | null = null;
@@ -826,9 +1078,17 @@ export class BrowserController {
   >();
   private cdpClockOffsetMs: number | null = null;
   private panelView: WebContentsView | null = null;
+  private mapDirtyPaths: string[] = [];
+  private panelDirtyPaths: string[] = [];
+  private panelCodeAction: ((ok: boolean) => void) | null = null;
+  private inspectorWindow: BrowserWindow | null = null;
+  private inspectorWindowReattaching = false;
+  private inspectorWidth = DEFAULT_SHELL_STATE.tools.inspector.width;
   private readonly inspectWindow: UnifiedWindow;
   private panelRuntime: InspectionRuntime = { ...OFF_RUNTIME };
+  private observationDocument = 0;
   private runtime: NodeInspector | null = null;
+  private launchError: string | null = null;
   private frontendLauncher: AppLauncher | null = null;
   private backendLauncher: AppLauncher | null = null;
   private readonly panel: InspectionPanel;
@@ -851,8 +1111,8 @@ export class BrowserController {
   private readonly runtimeJsonActivitySeen = new Set<string>();
   private jsonRuntimeSequence = 0;
   private readonly runtimeJson = new Map<string, FlowJsonMovement>();
-  private readonly jsonBodySent = new Set<string>();
-  private readonly requestBodySent = new Set<string>();
+  private jsonPushPending = false;
+  private requestPushPending = false;
   private dataPushTimer: ReturnType<typeof setTimeout> | null = null;
   private jsonCaptureInfo: FlowJsonCaptureState | null = null;
   private jsonMovements = 0;
@@ -896,9 +1156,15 @@ export class BrowserController {
   ) {
     this.state = idleState();
     this.panel = new InspectionPanel(options.panelPreloadPath, log);
-    this.inspectWindow = new UnifiedWindow(options.unifiedPreloadPath, log, () => {
-      this.handleInspectWindowClosed();
-    });
+    this.inspectWindow = new UnifiedWindow(
+      options.unifiedPreloadPath,
+      log,
+      () => {
+        this.handleInspectWindowClosed();
+        this.options.onMapClosed?.();
+      },
+      () => this.options.onMapClosed?.(),
+    );
     this.routes = new BackendRouteIndex(() => this.options.getWorkspaceRoot(), log);
     this.security = new SecurityScanner(log, (url) => this.isWorkspaceUrl(url));
   }
@@ -920,6 +1186,13 @@ export class BrowserController {
   }
 
   async scanSecurity(): Promise<SecurityScanReport> {
+    if (!this.inspectionEnabled) {
+      return {
+        ...emptySecurityReport(),
+        status: 'error',
+        error: 'Activa la inspección para analizar el HTML, CSS y JavaScript de la página.',
+      };
+    }
     const view = this.view;
     if (
       view === null ||
@@ -940,12 +1213,15 @@ export class BrowserController {
         // Sin Debugger se analiza el HTML, CSS y las peticiones; los scripts quedan fuera.
       }
     }
-    this.send({
-      type: 'security',
-      report: { ...this.security.current(), status: 'scanning', error: null },
-    });
     let report: SecurityScanReport;
     try {
+      if (generation !== this.securityGeneration || view !== this.view || !this.inspectionEnabled) {
+        return this.security.current();
+      }
+      this.send({
+        type: 'security',
+        report: { ...this.security.current(), status: 'scanning', error: null },
+      });
       report = await this.security.scan({
         target,
         config: this.state.config,
@@ -958,13 +1234,17 @@ export class BrowserController {
         await this.setDebuggerEnabled(false).catch(() => undefined);
       }
     }
-    if (this.view !== view) {
-      this.security.markStale();
-      return this.security.current();
-    }
+    if (this.view !== view) return this.security.current();
     if (generation !== this.securityGeneration) return this.security.current();
     this.send({ type: 'security', report });
     return report;
+  }
+
+  private checkConnection(config: BrowserConfig): void {
+    if (this.state.config !== config) {
+      throw new BdtError(ERROR_CODES.BROWSER_CONNECT_FAILED, 'Se canceló la conexión anterior.');
+    }
+    if (this.launchError !== null) throw new Error(this.launchError);
   }
 
   async configure(request: BrowserTargetsRequest): Promise<BrowserSnapshot> {
@@ -976,7 +1256,12 @@ export class BrowserController {
       throw new BdtError(ERROR_CODES.INTERNAL, 'La ventana principal no está disponible.');
     }
 
-    this.teardownConnection();
+    if (!this.teardownConnection()) {
+      throw new BdtError(
+        ERROR_CODES.FILE_CONFLICT,
+        'Guarda o descarta los cambios del mapa antes de conectar otra aplicación.',
+      );
+    }
     this.window = window;
     this.state = {
       ...idleState(config, this.inspectionEnabled),
@@ -994,35 +1279,44 @@ export class BrowserController {
       sameProgram(frontendProgram, backendProgram);
     try {
       if (backendProgram !== null && !sharedProgram) {
-        if (await isUrlReachable(config.backend.url)) {
+        const running = await isUrlReachable(config.backend.url);
+        this.checkConnection(config);
+        if (running) {
           this.recordActivity({
             category: 'backend',
             title: 'El backend ya estaba en marcha',
-            detail: `No se lanzó el proceso detectado (${config.backend.url}).`,
+            detail: `No se lanzó el proceso detectado (${maskUrl(config.backend.url)}).`,
           });
         } else {
           config.backendLaunch = await this.launchBackend(config, backendProgram);
+          this.checkConnection(config);
         }
       }
       if (frontendProgram !== null) {
-        if (await isUrlReachable(config.frontend.url)) {
+        const running = await isUrlReachable(config.frontend.url);
+        this.checkConnection(config);
+        if (running) {
           this.recordActivity({
             category: 'frontend',
             title: 'El frontend ya estaba en marcha',
-            detail: `No se lanzó el proceso detectado (${config.frontend.url}).`,
+            detail: `No se lanzó el proceso detectado (${maskUrl(config.frontend.url)}).`,
           });
         } else {
           config.frontendLaunch = await this.launchFrontend(config, frontendProgram);
+          this.checkConnection(config);
           if (sharedProgram && config.frontendLaunch !== null && config.backendLaunch !== null) {
             config.backendLaunch = { ...config.backendLaunch, pid: config.frontendLaunch.pid };
           }
         }
       }
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'No se pudo arrancar el proyecto.';
-      this.teardownConnection();
-      this.state = { ...idleState(config, this.inspectionEnabled), error: message };
-      this.emitState();
+      if (this.state.config !== config) this.checkConnection(config);
+      const message = this.launchError ??
+        (error instanceof Error ? error.message : 'No se pudo arrancar el proyecto.');
+      if (this.teardownConnection()) {
+        this.state = { ...idleState(config, this.inspectionEnabled), error: message };
+        this.emitState();
+      }
       throw new BdtError(ERROR_CODES.BROWSER_CONNECT_FAILED, message, { cause: error });
     }
 
@@ -1055,6 +1349,8 @@ export class BrowserController {
     }
 
     const hostWindow = config.mode === 'window' ? this.createChromeWindow() : window;
+    if (config.mode === 'embedded') this.createChromeView(hostWindow);
+    this.inspectorWidth = this.shellInspectorState().width;
     this.trackShift(window.webContents, true);
     this.trackShift(hostWindow.webContents, true);
     const view = new WebContentsView({
@@ -1074,11 +1370,13 @@ export class BrowserController {
     hostWindow.contentView.addChildView(view);
 
     const panelView = this.panel.create();
+    panelView.setBackgroundColor(this.theme === 'dark' ? '#0e1116' : '#eff4fc');
     this.panelView = panelView;
     this.trackShift(panelView.webContents, true);
     hostWindow.contentView.addChildView(panelView);
-    this.connectRuntimeIfEnabled();
     this.updatePanel(null);
+    if (this.shellInspectorState().detached) this.detachInspector();
+    else this.setInspectorVisible(!this.shellInspectorState().hidden);
 
     if (config.mode === 'embedded') {
       this.applyBounds();
@@ -1091,43 +1389,41 @@ export class BrowserController {
 
     try {
       await view.webContents.loadURL('about:blank');
+      this.checkConnection(config);
       await this.attachCapture(view);
+      this.checkConnection(config);
       await this.installInspector(view);
+      this.checkConnection(config);
     } catch (error) {
-      this.teardownConnection();
-      this.state = {
-        ...idleState(config, this.inspectionEnabled),
-        error: 'No se pudo activar la captura de red en la página.',
-      };
-      this.emitState();
+      if (this.state.config !== config) this.checkConnection(config);
+      const message = this.launchError ?? 'No se pudo activar la captura de red en la página.';
+      if (this.teardownConnection()) {
+        this.state = {
+          ...idleState(config, this.inspectionEnabled),
+          error: message,
+        };
+        this.emitState();
+      }
       this.log.error('Fallo al adjuntar el depurador CDP', {
         message: error instanceof Error ? error.message : String(error),
       });
-      throw new BdtError(
-        ERROR_CODES.BROWSER_CONNECT_FAILED,
-        'No se pudo activar la captura de red en la página.',
-      );
+      throw new BdtError(ERROR_CODES.BROWSER_CONNECT_FAILED, message);
     }
 
     this.state = { ...this.state, connected: true, captureActive: true, loading: true };
     this.emitState();
 
-    this.routes.invalidate();
-    void this.routes
-      .refresh()
-      .then(() => {
-        this.syncInspectorRoutes();
-      })
-      .catch(() => undefined);
+    if (this.inspectionEnabled) this.refreshInspectorRoutes();
 
     void view.webContents.loadURL(config.frontend.url).catch((error: unknown) => {
       if (this.view !== view) return;
       const message = error instanceof Error ? error.message : String(error);
-      this.log.warn('No se pudo cargar el frontend', { message });
+      if (message.includes('ERR_ABORTED')) return;
+      this.log.warn('No se pudo cargar el frontend', { url: maskUrl(config.frontend.url) });
       this.state = {
         ...this.state,
         loading: false,
-        error: 'No se pudo cargar la página del frontend. Comprueba la URL y el puerto.',
+        error: this.state.error ?? 'No se pudo cargar la página del frontend. Comprueba la URL y el puerto.',
       };
       this.emitState();
     });
@@ -1169,6 +1465,7 @@ export class BrowserController {
     let inspectorPort: number | null = null;
     if (wantsInspector) {
       inspectorPort = config.nodeInspectorPort ?? (await findFreeLoopbackPort());
+      this.checkConnection(config);
       config.nodeInspectorPort = inspectorPort;
     }
     const launcher = new AppLauncher(this.log);
@@ -1239,7 +1536,7 @@ export class BrowserController {
     this.recordActivity({
       category: 'frontend',
       title: 'Frontend lanzado por la app',
-      detail: `PID ${String(info.pid)} · ${config.frontend.url}`,
+      detail: `PID ${String(info.pid)} · ${maskUrl(config.frontend.url)}`,
     });
     return { ...base, pid: info.pid };
   }
@@ -1254,22 +1551,103 @@ export class BrowserController {
     const label = role === 'frontend' ? 'El frontend lanzado' : 'El backend lanzado';
     const detail =
       code === null ? 'se detuvo de forma inesperada' : `terminó con código ${String(code)}`;
+    const reason = launcher.exitDetail();
+    const message = `${label} ${detail}.${reason === '' ? '' : ' ' + reason}`;
+    if (!this.state.connected && this.launchError === null) {
+      this.launchError = message;
+      if (role === 'backend') this.frontendLauncher?.stop();
+    }
     this.log.warn(`${label} se detuvo`, { code });
     this.recordActivity({
       category: role,
       tone: 'error',
       title: `${label} se detuvo`,
-      detail: `${detail}.`,
+      detail: message,
     });
-    this.state = { ...this.state, error: `${label} ${detail}.` };
+    this.state = { ...this.state, error: message };
     this.emitState();
   }
 
   disconnect(): BrowserState {
-    this.teardownConnection();
+    if (!this.teardownConnection()) return { ...this.state };
     this.state = idleState(null, this.inspectionEnabled);
     this.emitState();
     return { ...this.state };
+  }
+
+  requestQuit(onQuit: () => void): boolean {
+    return this.requestClose('quit', onQuit);
+  }
+
+  requestWindowClose(onClosed: () => void): boolean {
+    return this.requestClose('window-close', onClosed);
+  }
+
+  private requestClose(action: 'quit' | 'window-close', onClosed: () => void): boolean {
+    return this.requestCodeClose(action, onClosed, true);
+  }
+
+  private requestCodeClose(
+    action: 'quit' | 'window-close' | 'inspector-close',
+    onClosed: () => void,
+    includeMap: boolean,
+  ): boolean {
+    if (this.pendingMapCloseAction !== null) return false;
+    this.pendingMapCloseAction = action;
+    this.pendingCloseCompletion = onClosed;
+    if (includeMap && this.mapDirtyPaths.length > 0 && this.inspectWindow.close()) return false;
+    if (this.panelDirtyPaths.length > 0) {
+      this.sendPanelCloseBlocked();
+      return false;
+    }
+    if (includeMap) this.inspectWindow.close();
+    this.pendingMapCloseAction = null;
+    this.pendingCloseCompletion = null;
+    return true;
+  }
+
+  resolveMapClose(decision: 'save' | 'discard' | 'cancel'): void {
+    if (decision === 'cancel') {
+      this.pendingMapCloseAction = null;
+      this.pendingCloseCompletion = null;
+      return;
+    }
+    const action = this.pendingMapCloseAction;
+    if (action === null) return;
+    const finish = (async (): Promise<void> => {
+      if (action !== 'inspector-close') {
+        if (decision === 'discard') await this.options.mapTools.discardAllCode();
+        else await this.options.mapTools.saveAllCode();
+      }
+      const panelSaved = await this.resolvePanelCodeAction(decision);
+      if (!panelSaved) {
+        throw new BdtError(
+          ERROR_CODES.FILE_CONFLICT,
+          'No se pudieron guardar todos los archivos del inspector.',
+        );
+      }
+    })();
+    void finish.then(
+      () => {
+        if (this.pendingMapCloseAction !== action) return;
+        if (action === 'disconnect') {
+          this.disconnect();
+          return;
+        }
+        const onClosed = this.pendingCloseCompletion;
+        if (action === 'inspector-close') {
+          this.pendingMapCloseAction = null;
+          this.pendingCloseCompletion = null;
+          onClosed?.();
+          return;
+        }
+        this.pendingMapCloseAction = null;
+        this.pendingCloseCompletion = null;
+        this.disconnect();
+        onClosed?.();
+      },
+      () => undefined,
+    );
   }
 
   reload(): void {
@@ -1306,17 +1684,16 @@ export class BrowserController {
     this.sqlSampled = 0;
     this.sqlLastAt = null;
     this.runtimeJson.clear();
-    this.jsonBodySent.clear();
-    this.requestBodySent.clear();
     this.jsonMovements = 0;
     this.jsonBodies = 0;
     this.jsonLastAt = null;
     this.flowInteractions.clear();
     this.runtimeLinks.clear();
     this.runtimeHandlers.clear();
+    this.clearProvenanceValues();
     this.resetAutoResolve();
     this.markFlowDirty();
-    this.scheduleDataPush();
+    this.scheduleDataPush('both');
     this.scheduleAutoResolve();
     this.emitState();
     return { ...this.state };
@@ -1329,6 +1706,101 @@ export class BrowserController {
     }
   }
 
+  setMapBounds(bounds: BrowserBounds): void {
+    const parsed = BROWSER_BOUNDS_SCHEMA.safeParse(bounds);
+    if (!parsed.success) {
+      throw new BdtError(ERROR_CODES.IPC_INVALID_PAYLOAD, 'Los límites del mapa no son válidos.');
+    }
+    this.mapBounds = { ...parsed.data };
+    if (!this.inspectOpen || this.mapEmbeddedHidden || this.inspectWindow.isDetached()) return;
+    const window = this.window ?? this.getWindow();
+    if (window === null || window.isDestroyed()) return;
+    this.inspectWindow.attach(window, this.mapBounds);
+    this.inspectWindow.setVisible(this.mapBounds.visible);
+  }
+
+  setPreferences(preferences: ShellPreferences): void {
+    const activationChanged =
+      this.preferences.provenanceActivation !== preferences.provenanceActivation;
+    this.preferences = { ...preferences };
+    this.theme = preferences.theme;
+    this.hoverTipPinned = preferences.provenanceActivation === 'always';
+    this.inspector?.setHoverTipPinned(this.hoverTipPinned);
+    const chromeWindow = this.chromeWindow;
+    if (chromeWindow !== null && !chromeWindow.isDestroyed()) {
+      chromeWindow.setBackgroundColor(preferences.theme === 'dark' ? '#0e1116' : '#eff4fc');
+      applyWindowControlsOverlay(chromeWindow, preferences.theme);
+    }
+    if (this.chromeView !== null && !this.chromeView.webContents.isDestroyed()) {
+      this.chromeView.setBackgroundColor(preferences.theme === 'dark' ? '#0e1116' : '#eff4fc');
+    }
+    for (const contents of this.chromeReady) {
+      if (!contents.isDestroyed())
+        contents.send(BROWSER_CHROME_CHANNELS.preferences, this.preferences);
+    }
+    const inspectorWindow = this.inspectorWindow;
+    if (inspectorWindow !== null && !inspectorWindow.isDestroyed()) {
+      inspectorWindow.setBackgroundColor(preferences.theme === 'dark' ? '#0e1116' : '#eff4fc');
+      applyWindowControlsOverlay(inspectorWindow, preferences.theme);
+    }
+    const panelView = this.panelView;
+    if (panelView !== null && !panelView.webContents.isDestroyed()) {
+      panelView.setBackgroundColor(preferences.theme === 'dark' ? '#0e1116' : '#eff4fc');
+    }
+    this.panel.setPreferences(this.preferences);
+    this.inspectWindow.setPreferences(this.preferences);
+    if (activationChanged && preferences.provenanceActivation === 'always') {
+      this.jsonProvenanceDirty = true;
+    }
+    this.syncProvenanceView();
+    if (
+      activationChanged &&
+      preferences.provenanceActivation === 'always' &&
+      this.inspectionEnabled
+    ) {
+      this.hoverResolutionCache = null;
+      this.inspector?.refreshHover();
+    }
+    this.sendChromeState();
+  }
+
+  private syncProvenanceView(): void {
+    this.inspector?.setProvenanceView({
+      activation: this.preferences.provenanceActivation,
+      overlay: this.preferences.provenanceOverlay,
+      theme: this.preferences.theme,
+      shiftHeld: this.shiftHeld,
+      enabled: this.inspectionEnabled,
+    });
+    const values =
+      this.inspectionEnabled &&
+      (this.preferences.provenanceActivation === 'always' || this.shiftHeld)
+        ? this.globalJsonProvenanceValues()
+        : [];
+    this.inspector?.setProvenanceValues([...values, ...this.provenanceValues.values()]);
+  }
+
+  private globalJsonProvenanceValues(): ProvenanceValue[] {
+    if (!this.jsonProvenanceDirty) return [...this.jsonProvenanceValues.values()];
+    this.jsonProvenanceValues.clear();
+    for (const request of this.buffer?.all() ?? []) {
+      const body = request.responseBody;
+      if (body === null) continue;
+      let values = this.jsonProvenanceCache.get(body);
+      if (values === undefined) {
+        values = provenanceValuesFromJsonBody(body, request.id);
+        this.jsonProvenanceCache.set(body, values);
+      }
+      for (const value of values) {
+        if (!this.jsonProvenanceValues.has(value.value)) {
+          this.jsonProvenanceValues.set(value.value, value);
+        }
+      }
+    }
+    this.jsonProvenanceDirty = false;
+    return [...this.jsonProvenanceValues.values()];
+  }
+
   private connectRuntimeIfEnabled(): void {
     if (!this.inspectionEnabled) return;
     const port = this.state.config?.nodeInspectorPort ?? null;
@@ -1338,14 +1810,78 @@ export class BrowserController {
     void this.runtime.connect(port);
   }
 
+  private codeInspector(): ClickInspector {
+    if (!this.state.connected || !this.state.inspectionEnabled || this.inspector === null) {
+      throw new BdtError(
+        ERROR_CODES.BROWSER_NOT_CONFIGURED,
+        'Conecta la página y activa la inspección para usar la vista Código.',
+      );
+    }
+    return this.inspector;
+  }
+
+  async inspectionCodeTree(nodeId?: number): Promise<InspectionCodeTreeResult> {
+    return this.codeInspector().codeTree(nodeId);
+  }
+
+  getInspectionObservation() {
+    return {
+      document: this.observationDocument,
+      card: this.inspectionSession?.card ?? null,
+      runtime: this.panelRuntime.status,
+    };
+  }
+
+  async interactWithInspectedPage(action: 'click' | 'fill', nodeId: number, text?: string) {
+    await this.codeInspector().interact(action, nodeId, text);
+  }
+
+  async inspectionCodeDetail(nodeId: number): Promise<InspectionCodeDetail> {
+    return this.codeInspector().codeDetail(nodeId);
+  }
+
+  async inspectionCodeSelect(nodeId: number): Promise<InspectionCard> {
+    const inspector = this.codeInspector();
+    const selection = await inspector.inspectCodeNode(nodeId);
+    await this.openInspection(selection.signal, selection.resolution, 'code');
+    const card = this.inspectionSession?.card;
+    if (card === undefined) throw new Error('No se pudo abrir la evidencia del nodo.');
+    return card;
+  }
+
+  async inspectionCodeCommand(command: InspectionCodeCommand): Promise<void> {
+    await this.codeInspector().codeCommand(command);
+    if (
+      command.action !== 'highlight' &&
+      command.action !== 'clear-highlight' &&
+      command.action !== 'scroll'
+    ) {
+      this.markFlowDirty();
+    }
+  }
+
   setInspection(enabled: boolean): BrowserState {
     this.inspectionEnabled = enabled;
     this.state = { ...this.state, inspectionEnabled: enabled };
     this.inspector?.setEnabled(enabled);
+    if (enabled) {
+      this.jsonProvenanceDirty = true;
+      if (this.state.connected) this.refreshInspectorRoutes();
+    }
+    this.syncProvenanceView();
     void this.setDebuggerEnabled(enabled).catch(() => undefined);
     if (!enabled) {
+      this.securityGeneration += 1;
+      if (this.securityScans > 0) {
+        this.security.markStale();
+        this.send({ type: 'security', report: this.security.current() });
+      }
+      this.clearProvenanceValues();
       this.runtime?.disconnect();
-      this.setMapOpen(false);
+      this.inspectOpen = false;
+      this.stopFlow();
+      if (this.options.setShellView !== undefined) this.options.setShellView('app');
+      else this.hideMapEmbedded();
       this.dismissCard();
     } else {
       this.connectRuntimeIfEnabled();
@@ -1379,15 +1915,26 @@ export class BrowserController {
     window.focus();
   }
 
-  handleWorkspaceChanged(): void {
+  handleWorkspaceChanged(changes: ReadonlySet<string> | null): void {
+    this.firstPartyUrls.clear();
     this.hoverProvenanceCache.clear();
     this.runtimeFileCache.clear();
     this.runtimeSourceCache.clear();
     this.symbols.invalidate();
+    if (changes !== null && !Array.from(changes).some(isRouteSource)) {
+      this.markFlowDirty();
+      return;
+    }
     this.routes.invalidate();
+    if (this.state.connected && this.inspectionEnabled) this.refreshInspectorRoutes();
+  }
+
+  private refreshInspectorRoutes(): void {
+    const view = this.view;
     void this.routes
       .refresh()
       .then(() => {
+        if (view !== this.view || !this.inspectionEnabled) return;
         this.syncInspectorRoutes();
         this.markFlowDirty();
       })
@@ -1396,7 +1943,9 @@ export class BrowserController {
 
   isChromeSender(sender: WebContents): boolean {
     const window = this.chromeWindow;
-    return window !== null && !window.isDestroyed() && sender === window.webContents;
+    if (window !== null && !window.isDestroyed() && sender === window.webContents) return true;
+    const view = this.chromeView;
+    return view !== null && !view.webContents.isDestroyed() && sender === view.webContents;
   }
 
   isPanelSender(sender: WebContents): boolean {
@@ -1407,28 +1956,293 @@ export class BrowserController {
     return this.inspectWindow.isSender(sender);
   }
 
+  chromeClear(sender: WebContents): void {
+    if (!this.isChromeSender(sender)) return;
+    this.clearRequests();
+  }
+
+  chromeDisconnect(sender: WebContents): void {
+    if (!this.isChromeSender(sender)) return;
+    this.disconnect();
+  }
+
+  chromeTogglePanel(sender: WebContents): void {
+    if (!this.isChromeSender(sender)) return;
+    const tool = this.shellInspectorState();
+    this.updateShellInspector({ hidden: !tool.hidden });
+  }
+
+  chromeTogglePanelDetached(sender: WebContents): void {
+    if (!this.isChromeSender(sender)) return;
+    const tool = this.shellInspectorState();
+    if (tool.detached) {
+      this.updateShellInspector({ detached: false, rect: null });
+      return;
+    }
+    const host = this.chromeWindow ?? this.window ?? this.getWindow();
+    const bounds = host?.getBounds() ?? { x: 80, y: 80 };
+    this.updateShellInspector({
+      detached: true,
+      hidden: false,
+      rect: {
+        x: bounds.x + 40,
+        y: bounds.y + 40,
+        width: tool.width,
+        height: tool.height,
+      },
+    });
+  }
+
+  setInspectorWidth(width: number): void {
+    this.inspectorWidth = Math.max(MIN_PANEL_WIDTH, Math.min(MAX_PANEL_WIDTH, Math.round(width)));
+    this.layoutHost();
+    this.sendInspectorShellState();
+  }
+
+  resizeInspector(width: number): void {
+    if (this.panelView === null || this.view === null || this.inspectorWindow !== null) return;
+    const current = this.panelView.getBounds().width;
+    const available = current + this.view.getBounds().width;
+    if (this.panelWidthFor(available) === 0) return;
+    // Un gesto contra el límite de la ventana no debe sustituir el ancho preferido.
+    const next = Math.max(MIN_PANEL_WIDTH, Math.min(MAX_PANEL_WIDTH, available - MIN_PAGE_WIDTH, Math.round(width)));
+    if (next !== current) this.updateShellInspector({ width: next });
+  }
+
+  setInspectorVisible(visible: boolean): void {
+    const shown = visible && this.state.inspectionEnabled;
+    const view = this.panelView;
+    if (view !== null && !view.webContents.isDestroyed()) {
+      view.setVisible(shown);
+    }
+    const window = this.inspectorWindow;
+    if (window !== null && !window.isDestroyed()) {
+      if (shown) {
+        if (window.isMinimized()) window.restore();
+        window.show();
+      } else {
+        window.hide();
+      }
+      this.layoutDetachedInspector();
+    }
+    this.layoutHost();
+    this.sendInspectorShellState();
+  }
+
+  setInspectorDetached(detached: boolean): void {
+    if (detached) this.detachInspector();
+    else this.attachInspector();
+  }
+
+  detachInspector(): void {
+    const view = this.panelView;
+    if (view === null || view.webContents.isDestroyed()) return;
+    this.updateShellInspector({ detached: true, hidden: false });
+    const current = this.inspectorWindow;
+    if (current !== null && !current.isDestroyed()) {
+      current.show();
+      current.focus();
+      return;
+    }
+    const tool = this.shellInspectorState();
+    const window = new BrowserWindow({
+      ...windowFrameOptions(this.theme),
+      x: tool.rect?.x,
+      y: tool.rect?.y,
+      width: tool.rect?.width ?? tool.width,
+      height: tool.rect?.height ?? tool.height,
+      minWidth: 320,
+      minHeight: 240,
+      show: false,
+      backgroundColor: this.theme === 'dark' ? '#0e1116' : '#eff4fc',
+      title: 'Inspector · Fullstack DevTools',
+      autoHideMenuBar: true,
+      webPreferences: {
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        webviewTag: false,
+        spellcheck: false,
+        allowRunningInsecureContent: false,
+      },
+    });
+    applyWindowControlsOverlay(window, this.theme);
+    window.setMenuBarVisibility(false);
+    hardenSession(window.webContents.session);
+    window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    window.webContents.on('will-navigate', (event) => event.preventDefault());
+    window.on('close', (event) => {
+      if (this.inspectorWindow !== window || this.inspectorWindowReattaching) return;
+      const closed = this.requestInspectorWindowClose(() =>
+        this.closeInspectorWindow(window, false),
+      );
+      if (!closed) event.preventDefault();
+    });
+    window.once('closed', () => {
+      if (this.inspectorWindow !== window) return;
+      const notify = !this.inspectorWindowReattaching;
+      this.inspectorWindow = null;
+      this.inspectorWindowReattaching = false;
+      const panelView = this.panelView;
+      if (panelView !== null && !panelView.webContents.isDestroyed()) {
+        try {
+          window.contentView.removeChildView(panelView);
+        } catch {
+          this.log.warn('No se pudo retirar el inspector de su ventana');
+        }
+        const host = this.chromeWindow ?? this.window ?? this.getWindow();
+        if (host !== null && !host.isDestroyed()) host.contentView.addChildView(panelView);
+      }
+      this.layoutHost();
+      this.sendInspectorShellState();
+      if (notify) this.options.onInspectorClosed?.();
+    });
+    window.on('resize', () => {
+      if (this.inspectorWindow === window) this.layoutDetachedInspector();
+    });
+    this.inspectorWindow = window;
+    this.inspectorWindowReattaching = false;
+    try {
+      window.contentView.removeChildView(view);
+    } catch {
+      this.log.warn('No se pudo retirar el inspector del navegador');
+    }
+    window.contentView.addChildView(view);
+    this.layoutDetachedInspector();
+    window.once('ready-to-show', () => {
+      if (this.inspectorWindow === window) window.show();
+    });
+    this.sendInspectorShellState();
+  }
+
+  attachInspector(): void {
+    this.updateShellInspector({ detached: false, rect: null });
+    const window = this.inspectorWindow;
+    const view = this.panelView;
+    if (window === null || window.isDestroyed()) {
+      this.layoutHost();
+      return;
+    }
+    if (view !== null && !view.webContents.isDestroyed()) {
+      try {
+        window.contentView.removeChildView(view);
+      } catch {
+        this.log.warn('No se pudo retirar el inspector de su ventana');
+      }
+      const host = this.chromeWindow ?? this.window ?? this.getWindow();
+      if (host !== null && !host.isDestroyed()) host.contentView.addChildView(view);
+    }
+    this.closeInspectorWindow(window, true);
+    this.layoutHost();
+    this.sendInspectorShellState();
+  }
+
+  private shellInspectorState(): ShellToolState {
+    const state = this.options.getShellState?.();
+    if (state !== null && state !== undefined) return { ...state.tools.inspector };
+    return { ...DEFAULT_SHELL_STATE.tools.inspector, width: this.inspectorWidth };
+  }
+
+  private updateShellInspector(patch: Partial<ShellToolState>): void {
+    const next = { ...this.shellInspectorState(), ...patch };
+    this.options.setShellTool?.('inspector', next);
+    queueMicrotask(() => this.sendInspectorShellState());
+  }
+
+  private sendInspectorShellState(): void {
+    const state = this.options.getShellState?.();
+    const view = this.panelView;
+    if (state === null || state === undefined || view === null || view.webContents.isDestroyed())
+      return;
+    view.webContents.send(SHELL_CHANNELS.state, state);
+    this.sendChromeState();
+  }
+
+  private requestInspectorWindowClose(onClosed: () => void): boolean {
+    return this.requestCodeClose('inspector-close', onClosed, false);
+  }
+
+  private sendPanelCloseBlocked(): void {
+    const view = this.panelView;
+    if (view === null || view.webContents.isDestroyed()) return;
+    view.webContents.send(BROWSER_PANEL_CHANNELS.mapCloseBlocked, this.panelDirtyPaths);
+  }
+
+  private resolvePanelCodeAction(decision: 'save' | 'discard'): Promise<boolean> {
+    const view = this.panelView;
+    if (view === null || view.webContents.isDestroyed() || this.panelDirtyPaths.length === 0) {
+      return Promise.resolve(true);
+    }
+    return new Promise((resolve) => {
+      this.panelCodeAction = resolve;
+      view.webContents.send(BROWSER_PANEL_CHANNELS.codeAction, decision);
+    });
+  }
+
+  handlePanelCodeResult(sender: WebContents, ok: unknown): void {
+    if (!this.isPanelSender(sender)) return;
+    const resolve = this.panelCodeAction;
+    this.panelCodeAction = null;
+    resolve?.(ok === true);
+  }
+
+  private closeInspectorWindow(window: BrowserWindow, reattaching: boolean): void {
+    if (window.isDestroyed()) return;
+    this.inspectorWindowReattaching = reattaching;
+    window.close();
+  }
+
+  private layoutDetachedInspector(): void {
+    const window = this.inspectorWindow;
+    const view = this.panelView;
+    if (window === null || window.isDestroyed() || view === null) return;
+    const content = window.getContentBounds();
+    view.setBounds({ x: 0, y: 0, width: content.width, height: content.height });
+    view.setVisible(!this.shellInspectorState().hidden && this.state.inspectionEnabled);
+  }
+
+  mapWebContents(): WebContents | null {
+    return this.inspectWindow.webContents();
+  }
+
+  highlightNode(nodeId: string): void {
+    const node = this.flowState.snapshot?.nodes.find((candidate) => candidate.id === nodeId);
+    if (node?.selector === null || node?.selector === undefined) return;
+    this.highlightFlowElements([{ key: node.id, selector: node.selector }]);
+  }
+
   setMapDirtyPaths(paths: readonly string[]): void {
-    if (!this.inspectOpen) return;
-    this.inspectWindow.setDirtyPaths(paths);
+    this.mapDirtyPaths = [...new Set(paths)];
+    this.syncInspectDirtyPaths();
+  }
+
+  setPanelDirtyPaths(paths: readonly string[]): void {
+    this.panelDirtyPaths = [...new Set(paths)];
+    this.syncInspectDirtyPaths();
+  }
+
+  private syncInspectDirtyPaths(): void {
+    this.inspectWindow.setDirtyPaths([
+      ...new Set([...this.mapDirtyPaths, ...this.panelDirtyPaths]),
+    ]);
   }
 
   handleChromeReady(sender: WebContents): void {
     if (!this.isChromeSender(sender)) return;
-    this.chromeReady = true;
+    this.chromeReady.add(sender);
+    sender.send(BROWSER_CHROME_CHANNELS.preferences, this.preferences);
     this.sendChromeState();
   }
 
   handlePanelReady(sender: WebContents): void {
     if (this.inspectWindow.handleReady(sender)) {
-      this.inspectWindow.updateState(this.windowState());
-      this.jsonBodySent.clear();
-      this.requestBodySent.clear();
-      this.pushJsonState();
-      this.pushRequestState();
+      this.options.mapTools.register(sender);
+      this.options.onMapReady?.(sender);
       return;
     }
     if (!this.panel.handleReady(sender)) return;
     this.updatePanel(this.inspectionSession?.card ?? null);
+    this.sendInspectorShellState();
   }
 
   highlightFlowElements(targets: Array<{ key: string | null; selector: string }>): void {
@@ -1448,39 +2262,44 @@ export class BrowserController {
   }
 
   private updateFlowWindows(): void {
-    this.inspectWindow.updateState(this.windowState());
+    this.options.mapTools.updateMap(this.windowState());
   }
 
-  private scheduleDataPush(): void {
-    if (!this.flowOpen || this.dataPushTimer !== null) return;
+  private scheduleDataPush(kind: 'json' | 'requests' | 'both'): void {
+    if (!this.flowOpen) return;
+    if (kind !== 'requests') this.jsonPushPending = true;
+    if (kind !== 'json') this.requestPushPending = true;
+    if (this.dataPushTimer !== null) return;
     this.dataPushTimer = setTimeout(() => {
+      const json = this.jsonPushPending;
+      const requests = this.requestPushPending;
       this.dataPushTimer = null;
-      this.pushJsonState();
-      this.pushRequestState();
+      this.jsonPushPending = false;
+      this.requestPushPending = false;
+      if (json) this.pushJsonState();
+      if (requests) this.pushRequestState();
     }, JSON_PUSH_MS);
+  }
+
+  private cancelDataPush(): void {
+    if (this.dataPushTimer !== null) clearTimeout(this.dataPushTimer);
+    this.dataPushTimer = null;
+    this.jsonPushPending = false;
+    this.requestPushPending = false;
   }
 
   private pushJsonState(): void {
     if (!this.flowOpen) return;
-    const movements = [...this.runtimeJson.values()]
-      .sort((left, right) => right.at - left.at)
-      .map((movement) => {
-        if (movement.body === null) return movement;
-        if (this.jsonBodySent.has(movement.id)) {
-          return { ...movement, body: null, bodyOmitted: true };
-        }
-        this.jsonBodySent.add(movement.id);
-        return movement;
-      });
+    const movements = [...this.runtimeJson.values()].sort((left, right) => right.at - left.at);
     const payload: FlowJsonState = { capture: this.jsonCaptureView(), movements };
-    this.inspectWindow.updateJsonState(payload);
+    this.options.mapTools.updateJson(payload);
   }
 
   // Los cuerpos de petición se envían una sola vez, igual que los movimientos JSON; el
   // preload los conserva en caché y aquí solo se marca que ya viajaron.
-  private requestWeightBytes(): Map<string, RequestWeight> {
+  private requestWeightBytes(requests: readonly CapturedRequest[]): Map<string, RequestWeight> {
     const out = new Map<string, RequestWeight>();
-    for (const request of this.buffer?.all() ?? []) {
+    for (const request of requests) {
       const sent = request.requestBody;
       const received = request.responseBody;
       if (sent === null && received === null) continue;
@@ -1498,28 +2317,8 @@ export class BrowserController {
     if (!this.flowOpen) return;
     const buffer = this.buffer;
     if (buffer === null) return;
-    const requests: FlowRequestDetail[] = buffer.all().map((request) => {
-      const detail: FlowRequestDetail = { ...request };
-      if (request.requestBody !== null) {
-        if (this.requestBodySent.has(`${request.id}:request`)) {
-          detail.requestBody = null;
-          detail.requestBodyOmitted = true;
-        } else {
-          this.requestBodySent.add(`${request.id}:request`);
-        }
-      }
-      if (request.responseBody !== null) {
-        if (this.requestBodySent.has(`${request.id}:response`)) {
-          detail.responseBody = null;
-          detail.responseBodyOmitted = true;
-        } else {
-          this.requestBodySent.add(`${request.id}:response`);
-        }
-      }
-      return detail;
-    });
-    const payload: FlowRequestState = { requests };
-    this.inspectWindow.updateRequestState(payload);
+    const payload: FlowRequestState = { requests: buffer.all() };
+    this.options.mapTools.updateRequests(payload);
   }
 
   private sqlCaptureView(): FlowSqlCaptureState | null {
@@ -1552,6 +2351,7 @@ export class BrowserController {
       snapshot: this.flowState.snapshot,
     };
     this.updateFlowWindows();
+    this.scheduleDataPush('both');
     void this.refreshFlow(true).finally(() => {
       this.scheduleAutoResolve();
     });
@@ -1566,12 +2366,7 @@ export class BrowserController {
       clearTimeout(this.flowTimer);
       this.flowTimer = null;
     }
-    if (this.dataPushTimer !== null) {
-      clearTimeout(this.dataPushTimer);
-      this.dataPushTimer = null;
-    }
-    this.jsonBodySent.clear();
-    this.requestBodySent.clear();
+    this.cancelDataPush();
     if (this.inventoryTimer !== null) {
       clearTimeout(this.inventoryTimer);
       this.inventoryTimer = null;
@@ -1588,28 +2383,21 @@ export class BrowserController {
   }
 
   private handleInspectWindowClosed(): void {
+    this.mapEmbeddedHidden = true;
     if (!this.inspectOpen) return;
     this.inspectOpen = false;
     this.stopFlow();
   }
 
-  setMapOpen(open: boolean): void {
-    if (!open) {
-      if (!this.inspectOpen) return;
-      if (this.inspectWindow.hasDirtyFiles()) {
-        this.inspectWindow.close();
-        return;
-      }
-      this.inspectOpen = false;
-      this.inspectWindow.close();
-      this.stopFlow();
-      return;
-    }
-    if (!this.state.inspectionEnabled || this.view === null) return;
-    if (this.inspectOpen) {
-      this.inspectWindow.focus();
-      return;
-    }
+  private ensureMapOpen(): boolean {
+    if (
+      this.pendingMapCloseAction !== null ||
+      this.view === null ||
+      !this.state.connected ||
+      !this.state.inspectionEnabled
+    )
+      return false;
+    if (this.inspectOpen) return true;
     this.inspectOpen = true;
     this.cancelHover();
     this.inspectWindow.open();
@@ -1618,6 +2406,54 @@ export class BrowserController {
       this.trackShift(contents);
     }
     this.startFlow();
+    return true;
+  }
+
+  showMapEmbedded(): void {
+    if (!this.ensureMapOpen()) return;
+    this.mapEmbeddedHidden = false;
+    if (this.inspectWindow.isDetached()) {
+      this.inspectWindow.setVisible(true);
+      this.inspectWindow.focus();
+      return;
+    }
+    const window = this.window ?? this.getWindow();
+    if (window === null || window.isDestroyed()) return;
+    this.inspectWindow.attach(window, this.mapBounds);
+    this.inspectWindow.setVisible(true);
+  }
+
+  hideMapEmbedded(): void {
+    this.mapEmbeddedHidden = true;
+    this.inspectWindow.setVisible(false);
+  }
+
+  detachMap(): boolean {
+    if (!this.ensureMapOpen()) return false;
+    this.mapEmbeddedHidden = false;
+    if (this.inspectWindow.isDetached()) {
+      this.inspectWindow.setVisible(true);
+      this.inspectWindow.focus();
+      return true;
+    }
+    this.showMapEmbedded();
+    this.inspectWindow.detach();
+    return true;
+  }
+
+  attachMap(): void {
+    this.showMapEmbedded();
+  }
+
+  setMapOpen(open: boolean): void {
+    if (!open) {
+      if (this.options.setShellView !== undefined) this.options.setShellView('app');
+      else this.hideMapEmbedded();
+      return;
+    }
+    if (!this.ensureMapOpen()) return;
+    if (this.options.setShellView !== undefined) this.options.setShellView('map');
+    else this.showMapEmbedded();
   }
 
   private markFlowDirty(): void {
@@ -1627,7 +2463,7 @@ export class BrowserController {
   }
 
   private scheduleFlowRefresh(): void {
-    if (!this.flowOpen || this.flowTimer !== null) return;
+    if (!this.flowOpen || this.flowTimer !== null || this.flowBuilding || this.state.loading) return;
     this.flowTimer = setTimeout(() => {
       this.flowTimer = null;
       void this.refreshFlow(false);
@@ -1638,24 +2474,19 @@ export class BrowserController {
     if (!this.flowOpen) return;
     // Mientras la página carga, las peticiones llegan a ráfagas: reconstruir el mapa
     // en cada ráfaga compite con la carga y la frena. Se reconstruye al terminar.
-    if (!refreshRoutes && this.state.loading) {
+    if ((!refreshRoutes && this.state.loading) || this.flowBuilding) {
       this.flowDirty = true;
-      this.scheduleFlowRefresh();
-      return;
-    }
-    if (this.flowBuilding) {
-      this.flowDirty = true;
-      this.scheduleFlowRefresh();
       return;
     }
     const generation = ++this.flowGeneration;
     this.flowBuilding = true;
     this.flowDirty = false;
-    this.flowState = { ...this.flowState, open: true, building: true, error: null };
-    this.updateFlowWindows();
+    if (!this.flowState.building) {
+      this.flowState = { ...this.flowState, open: true, building: true, error: null };
+      this.updateFlowWindows();
+    }
     try {
       if (refreshRoutes) {
-        this.routes.invalidate();
         await Promise.all([
           this.routes.refresh(),
           this.ensureFrontendFramework(),
@@ -1665,9 +2496,10 @@ export class BrowserController {
       }
       if (generation !== this.flowGeneration || !this.flowOpen) return;
       const started = Date.now();
+      const requests = this.buffer?.all() ?? [];
       const snapshot = buildFlowSnapshot({
         traces: this.flowLedger.all(),
-        requests: this.buffer?.all() ?? [],
+        requests,
         routes: this.routes.all(),
         databases: this.routes.databases(),
         revision: ++this.flowRevision,
@@ -1685,7 +2517,7 @@ export class BrowserController {
       });
       await this.nodeWeights.apply(snapshot, {
         rootPath: this.options.getWorkspaceRoot(),
-        requestBytes: this.requestWeightBytes(),
+        requestBytes: this.requestWeightBytes(requests),
       });
       if (generation !== this.flowGeneration || !this.flowOpen) return;
       this.flowState = { open: true, building: false, error: null, snapshot };
@@ -1715,7 +2547,6 @@ export class BrowserController {
       if (generation === this.flowGeneration) {
         this.flowBuilding = false;
         if (this.flowDirty && this.flowOpen) {
-          this.flowDirty = false;
           this.scheduleFlowRefresh();
         }
       }
@@ -1723,6 +2554,7 @@ export class BrowserController {
   }
 
   private resetFlow(): void {
+    this.cancelDataPush();
     this.inspectOpen = false;
     this.flowGeneration += 1;
     this.flowBuilding = false;
@@ -1742,8 +2574,6 @@ export class BrowserController {
     this.sqlSampled = 0;
     this.sqlLastAt = null;
     this.runtimeJson.clear();
-    this.jsonBodySent.clear();
-    this.requestBodySent.clear();
     this.jsonCaptureInfo = null;
     this.jsonMovements = 0;
     this.jsonBodies = 0;
@@ -1759,6 +2589,7 @@ export class BrowserController {
     this.frontendDetection = null;
     this.frontendDetectionUrl = null;
     this.flowState = { open: false, building: false, error: null, snapshot: null };
+    this.options.mapTools.reset();
     this.updateFlowWindows();
   }
 
@@ -1773,11 +2604,9 @@ export class BrowserController {
   private async refreshInventory(schedule = true): Promise<void> {
     const view = this.view;
     if (view === null || view.webContents.isDestroyed()) return;
-    if (!this.state.connected || !this.state.inspectionEnabled) return;
-    if (this.state.loading) {
-      if (schedule) this.scheduleInventoryRefresh(600);
-      return;
-    }
+    if (!this.flowOpen || !this.state.connected || !this.state.inspectionEnabled || this.state.loading) return;
+    const documentId = this.observationDocument;
+    const generation = this.autoResolveGeneration;
     const contents = view.webContents;
     let url: string;
     try {
@@ -1788,7 +2617,7 @@ export class BrowserController {
     }
     if (!url.startsWith('http://') && !url.startsWith('https://')) return;
     if (this.inventoryRunning) {
-      if (schedule) this.scheduleInventoryRefresh(600);
+      this.scheduleInventoryRefresh(600);
       return;
     }
     this.inventoryRunning = true;
@@ -1807,7 +2636,8 @@ export class BrowserController {
       } else {
         result = await contents.executeJavaScript(INVENTORY_SCRIPT);
       }
-      if (this.view?.webContents !== contents) return;
+      if (this.view !== view || !this.flowOpen || !this.inspectionEnabled ||
+          documentId !== this.observationDocument || generation !== this.autoResolveGeneration) return;
       const controls = parseInventory(result);
       const signature = inventorySignature(controls);
       const changed = signature !== this.inventoryKey;
@@ -1912,6 +2742,8 @@ export class BrowserController {
   }
 
   private handlePageChanged(): void {
+    this.observationDocument += 1;
+    this.clearProvenanceValues();
     this.inventory = [];
     this.inventoryKey = '';
     this.runtimeHandlers.clear();
@@ -1934,6 +2766,7 @@ export class BrowserController {
   }
 
   private async ensureFrontendFramework(): Promise<string | null> {
+    if (!this.inspectionEnabled) return null;
     const contents = this.view?.webContents;
     if (contents === undefined || contents.isDestroyed()) return null;
     let url: string;
@@ -2054,13 +2887,16 @@ export class BrowserController {
 
   chromeToggleHoverTip(sender: WebContents): void {
     if (!this.isChromeSender(sender)) return;
-    this.setHoverTipPinned(!this.hoverTipPinned);
-  }
-
-  private setHoverTipPinned(pinned: boolean): void {
-    this.hoverTipPinned = pinned;
-    this.inspector?.setHoverTipPinned(pinned);
-    this.sendChromeState();
+    const pinned = this.preferences.provenanceActivation !== 'always';
+    const preferences: ShellPreferences = {
+      ...this.preferences,
+      provenanceActivation: pinned ? 'always' : 'shift',
+    };
+    if (this.options.setShellPreferences !== undefined) {
+      this.options.setShellPreferences(preferences);
+    } else {
+      this.setPreferences(preferences);
+    }
   }
 
   private setTipFrozen(frozen: boolean): void {
@@ -2077,14 +2913,22 @@ export class BrowserController {
     if (this.shiftTracked.has(contents)) return;
     this.shiftTracked.add(contents);
     contents.on('before-input-event', (_event, input) => {
-      if (
-        ctrlFreezesTip &&
-        input.type === 'keyDown' &&
-        input.key === 'Control' &&
-        !input.isAutoRepeat
-      ) {
-        this.setTipFrozen(!this.hoverTipFrozen);
-        return;
+      if (ctrlFreezesTip) {
+        if (input.type === 'keyDown' && input.key === 'Control' && !input.isAutoRepeat) {
+          this.ctrlPressedAt.set(contents, Date.now());
+          return;
+        }
+        if (input.type === 'keyDown' && input.key !== 'Control') {
+          this.ctrlPressedAt.delete(contents);
+        }
+        if (input.type === 'keyUp' && input.key === 'Control') {
+          const pressedAt = this.ctrlPressedAt.get(contents);
+          this.ctrlPressedAt.delete(contents);
+          if (pressedAt !== undefined && Date.now() - pressedAt <= 350) {
+            this.setTipFrozen(!this.hoverTipFrozen);
+          }
+          return;
+        }
       }
       if (input.key !== 'Shift') return;
       if (input.type === 'keyDown') {
@@ -2094,9 +2938,11 @@ export class BrowserController {
       }
     });
     contents.on('blur', () => {
+      this.ctrlPressedAt.delete(contents);
       this.setShiftHeld(false);
     });
     contents.on('destroyed', () => {
+      this.ctrlPressedAt.delete(contents);
       this.setShiftHeld(false);
     });
   }
@@ -2104,8 +2950,13 @@ export class BrowserController {
   private setShiftHeld(held: boolean): void {
     if (this.shiftHeld === held) return;
     this.shiftHeld = held;
-    this.inspector?.setShiftHeld(held);
+    if (held) this.jsonProvenanceDirty = true;
+    this.syncProvenanceView();
     this.inspectWindow.setShiftHeld(held);
+    if (held && this.inspectionMode === 'html' && this.inspectionEnabled) {
+      this.hoverResolutionCache = null;
+      this.inspector?.refreshHover();
+    }
   }
 
   selectPanelRequest(requestId: string): void {
@@ -2136,6 +2987,7 @@ export class BrowserController {
     this.hoverPending = null;
     this.hoverResolutionCache = null;
     this.inspector?.hideTooltip();
+    this.inspector?.applyProvenance([]);
   }
 
   private cancelInspection(): void {
@@ -2147,26 +2999,26 @@ export class BrowserController {
   }
 
   handleWindowClosed(): void {
-    this.teardownConnection();
-    this.state = idleState(null, this.inspectionEnabled);
+    const tornDown = this.teardownConnection();
     this.window = null;
+    if (tornDown) this.state = idleState(null, this.inspectionEnabled);
   }
 
   dispose(): void {
-    this.inspectWindow.close();
     this.teardownConnection();
     this.window = null;
   }
 
   private createChromeWindow(): BrowserWindow {
     const window = new BrowserWindow({
+      ...windowFrameOptions(this.theme),
       width: 1360,
       height: 880,
       minWidth: 900,
       minHeight: 520,
       show: false,
-      backgroundColor: '#0e1116',
-      title: 'Navegador · Backend DevTools',
+      backgroundColor: this.theme === 'dark' ? '#0e1116' : '#eff4fc',
+      title: 'Navegador · Fullstack DevTools',
       autoHideMenuBar: true,
       webPreferences: {
         preload: this.options.chromePreloadPath,
@@ -2178,12 +3030,15 @@ export class BrowserController {
         allowRunningInsecureContent: false,
       },
     });
+    applyWindowControlsOverlay(window, this.theme);
     window.setMenuBarVisibility(false);
-    window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-    window.webContents.on('will-navigate', (event) => {
+    const chromeContents = window.webContents;
+    hardenSession(chromeContents.session);
+    chromeContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    chromeContents.on('will-navigate', (event) => {
       event.preventDefault();
     });
-    window.webContents.on('will-redirect', (event) => {
+    chromeContents.on('will-redirect', (event) => {
       event.preventDefault();
     });
     window.once('ready-to-show', () => {
@@ -2196,22 +3051,60 @@ export class BrowserController {
         this.layoutChrome();
       }
     });
+    window.on('close', (event) => {
+      if (this.chromeWindow !== window) return;
+      const closed = this.requestWindowClose(() => {
+        if (!window.isDestroyed()) window.close();
+      });
+      if (!closed) event.preventDefault();
+    });
     window.on('closed', () => {
       if (this.chromeWindow !== window) return;
       this.chromeWindow = null;
-      this.chromeReady = false;
-      this.teardownConnection();
-      this.state = idleState(null, this.inspectionEnabled);
-      this.emitState();
+      this.chromeReady.delete(chromeContents);
+      if (this.teardownConnection()) {
+        this.state = idleState(null, this.inspectionEnabled);
+        this.emitState();
+      }
     });
     this.chromeWindow = window;
-    this.chromeReady = false;
     void window.loadURL(CHROME_URL).catch((error: unknown) => {
       this.log.warn('No se pudo cargar la barra del navegador', {
         message: error instanceof Error ? error.message : String(error),
       });
     });
     return window;
+  }
+
+  private createChromeView(host: BrowserWindow): void {
+    const view = new WebContentsView({
+      webPreferences: {
+        partition: CHROME_PARTITION,
+        preload: this.options.chromePreloadPath,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        webviewTag: false,
+        spellcheck: false,
+        allowRunningInsecureContent: false,
+      },
+    });
+    view.setBackgroundColor(this.theme === 'dark' ? '#0e1116' : '#eff4fc');
+    view.setVisible(false);
+    hardenSession(view.webContents.session);
+    const contents = view.webContents;
+    contents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    contents.on('will-navigate', (event) => event.preventDefault());
+    contents.on('will-redirect', (event) => event.preventDefault());
+    contents.on('will-attach-webview', (event) => event.preventDefault());
+    contents.on('destroyed', () => this.chromeReady.delete(contents));
+    host.contentView.addChildView(view);
+    this.chromeView = view;
+    void contents.loadURL(CHROME_URL).catch((error: unknown) => {
+      this.log.warn('No se pudo cargar la barra integrada del navegador', {
+        message: error instanceof Error ? error.message : String(error),
+      });
+    });
   }
 
   private layoutChrome(): void {
@@ -2231,28 +3124,43 @@ export class BrowserController {
   ): void {
     const view = this.view;
     if (view === null) return;
+    const chromeView = this.chromeView;
+    const chromeHeight = Math.min(CHROME_HEIGHT, height);
+    if (chromeView !== null && !chromeView.webContents.isDestroyed()) {
+      chromeView.setBounds({ x, y, width, height: chromeHeight });
+      chromeView.setVisible(visible && chromeHeight > 0);
+    }
+    const contentY = y + chromeHeight;
+    const contentHeight = Math.max(0, height - chromeHeight);
     const panelView = this.panelView;
     const panelWidth = this.panelWidthFor(width);
     const pageWidth = Math.max(0, width - panelWidth);
-    view.setBounds({ x, y, width: pageWidth, height });
-    view.setVisible(visible && pageWidth > 0 && height > 0);
+    view.setBounds({ x, y: contentY, width: pageWidth, height: contentHeight });
+    view.setVisible(visible && pageWidth > 0 && contentHeight > 0);
     if (panelView === null) return;
     if (panelWidth > 0) {
       panelView.setBounds({
         x: x + pageWidth,
-        y,
+        y: contentY,
         width: panelWidth,
-        height,
+        height: contentHeight,
       });
     }
-    panelView.setVisible(visible && panelWidth > 0 && height > 0);
+    panelView.setVisible(visible && panelWidth > 0 && contentHeight > 0);
   }
 
   private panelWidthFor(width: number): number {
-    if (!this.state.inspectionEnabled || width < MIN_HOST_WIDTH_FOR_PANEL) {
+    const tool = this.shellInspectorState();
+    if (
+      !this.state.inspectionEnabled ||
+      tool.hidden ||
+      tool.detached ||
+      this.inspectorWindow !== null ||
+      width < MIN_PAGE_WIDTH + MIN_PANEL_WIDTH
+    ) {
       return 0;
     }
-    return Math.min(PANEL_WIDTH, Math.max(MIN_PANEL_WIDTH, Math.round(width * 0.36)));
+    return Math.min(this.inspectorWidth, width - MIN_PAGE_WIDTH, MAX_PANEL_WIDTH);
   }
 
   private hardenView(view: WebContentsView): void {
@@ -2286,6 +3194,9 @@ export class BrowserController {
         this.log.warn('Redirección de la página bloqueada', { url: maskUrl(url) });
       }
     });
+    contents.on('did-start-navigation', (details) => {
+      if (isCurrent() && details.isMainFrame && !details.isSameDocument) this.observationDocument += 1;
+    });
     contents.on('did-start-loading', () => {
       if (!isCurrent()) return;
       this.securityGeneration += 1;
@@ -2311,7 +3222,7 @@ export class BrowserController {
     contents.on('did-finish-load', () => {
       if (!isCurrent()) return;
       this.handlePageChanged();
-      void this.ensureFrontendFramework();
+      if (this.inspectionEnabled) void this.ensureFrontendFramework();
     });
     contents.on('did-navigate', (_event, url) => {
       if (!isCurrent()) return;
@@ -2343,7 +3254,7 @@ export class BrowserController {
       const window = this.chromeWindow;
       if (window !== null && !window.isDestroyed()) {
         window.setTitle(
-          clean === '' ? 'Navegador · Backend DevTools' : `${clean} · Backend DevTools`,
+          clean === '' ? 'Navegador · Fullstack DevTools' : `${clean} · Fullstack DevTools`,
         );
       }
       this.emitState();
@@ -2392,6 +3303,7 @@ export class BrowserController {
     try {
       const url = new URL(rawUrl);
       if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
+      if (url.username !== '' || url.password !== '') return false;
       return url.origin === config.frontend.origin || url.origin === config.backend.origin;
     } catch {
       return false;
@@ -2399,7 +3311,11 @@ export class BrowserController {
   }
 
   private setDebuggerEnabled(enabled: boolean): Promise<void> {
-    const run = this.debuggerGate.then(() => this.applyDebuggerEnabled(enabled));
+    const view = this.view;
+    const run = this.debuggerGate.then(() => {
+      if (view !== this.view || enabled !== this.inspectionEnabled) return;
+      return this.applyDebuggerEnabled(enabled);
+    });
     this.debuggerGate = run.catch(() => undefined);
     return run;
   }
@@ -2418,16 +3334,18 @@ export class BrowserController {
         // promesa de la página; solo se usa el primer frame de la pila síncrona.
         await target.sendCommand('Debugger.setAsyncCallStackDepth', { maxDepth: 0 });
       } catch (error) {
+        await target.sendCommand('Debugger.disable').catch(() => undefined);
         this.log.warn('No se pudo activar el dominio Debugger', {
           message: error instanceof Error ? error.message : String(error),
         });
         throw error;
       }
-      this.debuggerEnabled = true;
+      if (this.view === view) this.debuggerEnabled = true;
       return;
     }
     this.debuggerEnabled = false;
     await target.sendCommand('Debugger.disable').catch(() => undefined);
+    if (this.view !== view) return;
     this.inspector?.dropScriptCaches();
     this.security.handleMessage('Debugger.globalObjectCleared', {});
   }
@@ -2439,10 +3357,11 @@ export class BrowserController {
       await withTimeout(target.sendCommand('Network.enable'), 'Network.enable');
       await withTimeout(target.sendCommand('Runtime.enable'), 'Runtime.enable');
       await target.sendCommand('Log.enable').catch(() => undefined);
+      if (this.view !== view) return;
       this.debuggerEnabled = false;
       this.debuggerGate = Promise.resolve();
       if (this.state.inspectionEnabled) {
-        await this.applyDebuggerEnabled(true);
+        await this.setDebuggerEnabled(true);
       }
       this.log.debug('Captura CDP activa');
     } catch (error) {
@@ -2473,12 +3392,15 @@ export class BrowserController {
     this.hoverTipFrozen = false;
     try {
       await inspector.install(view.webContents.debugger);
+      if (this.inspector !== inspector || view !== this.view) return;
       inspector.setEnabled(this.state.inspectionEnabled);
       inspector.setHoverTipPinned(this.hoverTipPinned);
+      this.syncProvenanceView();
     } catch (error) {
+      if (this.inspector !== inspector || view !== this.view) return;
       this.inspector = null;
-      this.inspectionEnabled = false;
-      this.state = { ...this.state, inspectionEnabled: false };
+      inspector.dispose();
+      this.setInspection(false);
       this.log.warn('La inspección por clic no está disponible', {
         message: error instanceof Error ? error.message : String(error),
       });
@@ -2572,7 +3494,11 @@ export class BrowserController {
     }
   }
 
-  private async openInspection(signal: InspectorClickSignal): Promise<void> {
+  private async openInspection(
+    signal: InspectorClickSignal,
+    resolved?: ClickResolution,
+    source: 'page' | 'code' = 'page',
+  ): Promise<void> {
     if (this.hostWindow() === null) return;
     this.cancelInspection();
 
@@ -2597,6 +3523,7 @@ export class BrowserController {
     };
     const session: InspectionSession = {
       id: card.id,
+      source,
       clickedAt: now,
       card,
       requests: new Map(),
@@ -2617,10 +3544,10 @@ export class BrowserController {
 
     let handler: InspectionHandler | null = null;
     try {
-      const resolved = await this.inspector?.resolveClick(signal);
-      handler = resolved?.handler ?? null;
-      if (resolved?.elementInfo != null) {
-        card.elementInfo = resolved.elementInfo;
+      const clickResolution = resolved ?? (await this.inspector?.resolveClick(signal));
+      handler = clickResolution?.handler ?? null;
+      if (clickResolution?.elementInfo != null) {
+        card.elementInfo = clickResolution.elementInfo;
       }
     } catch (error) {
       this.log.debug('No se pudo resolver el manejador del clic', {
@@ -2659,7 +3586,9 @@ export class BrowserController {
     const generation = this.hoverSequence;
     const mode = this.inspectionMode;
     const withHandler = mode !== 'html';
-    const cacheKey = signal.ref?.key ?? '';
+    const withRuntime =
+      withHandler || this.preferences.provenanceActivation === 'always' || this.shiftHeld;
+    const cacheKey = `${signal.ref?.key ?? ''}\u0000${mode}\u0000${String(withRuntime)}`;
     const cached = this.hoverResolutionCache;
     let resolution: HoverResolution | null = null;
     if (
@@ -2667,6 +3596,7 @@ export class BrowserController {
       cacheKey !== '' &&
       cached.key === cacheKey &&
       cached.mode === mode &&
+      cached.rawText === signal.rawText &&
       Date.now() - cached.at < HOVER_RESOLUTION_TTL_MS
     ) {
       const rect =
@@ -2679,20 +3609,33 @@ export class BrowserController {
       };
     } else {
       try {
-        resolution = await inspector.resolveHover(signal, withHandler);
+        resolution = await inspector.resolveHover(signal, withHandler, withRuntime);
       } catch (error) {
         this.log.debug('No se pudo inspeccionar el elemento bajo el mouse', {
           message: error instanceof Error ? error.message : String(error),
         });
       }
       if (resolution !== null && cacheKey !== '') {
-        this.hoverResolutionCache = { key: cacheKey, mode, at: Date.now(), value: resolution };
+        this.hoverResolutionCache = {
+          key: cacheKey,
+          mode,
+          rawText: signal.rawText ?? undefined,
+          at: Date.now(),
+          value: resolution,
+        };
       }
     }
     if (generation !== this.hoverSequence) return;
     if (resolution === null) {
       inspector.showTooltip(this.fallbackHoverTip(signal, mode));
       return;
+    }
+    try {
+      this.syncHoverProvenance(signal, resolution);
+    } catch (error) {
+      this.log.debug('No se pudo sincronizar la procedencia cromática', {
+        message: error instanceof Error ? error.message : String(error),
+      });
     }
     let tip: HoverTipData;
     let resolved = false;
@@ -2709,9 +3652,147 @@ export class BrowserController {
       tip.footer = 'No se pudo resolver la procedencia; revisa el registro.';
     }
     inspector.showTooltip(tip);
-    if (resolved && mode !== 'html') {
+    // El mapa acumula procedencia con cualquier hover: el modo solo limita lo que
+    // enseñan el tooltip y el panel (ADR-070), no la evidencia del grafo. En modo
+    // html no se resuelve la procedencia de página, pero el texto y los dataValues
+    // ya leídos bastan para que el respaldo por contenido enlace la celda con su
+    // petición; sin esto, «Ver interacciones» no alcanza el SQL de un elemento
+    // hovered en HTML/CSS (el modo por defecto).
+    if (resolved) {
       this.recordRuntimeResolution(resolution.element, resolution.handler, false);
     }
+  }
+
+  private syncHoverProvenance(signal: InspectorHoverSignal, resolution: HoverResolution): void {
+    const inspector = this.inspector;
+    if (inspector === null) return;
+    const element = resolution.element;
+    const provenance = this.hoverProvenance(element);
+    const runtime = element.runtime;
+    const rawText = signal.rawText ?? element.text ?? '';
+    const textNodes = signal.textNodes ?? [];
+    const intervals: ProvenanceInterval[] = [];
+
+    for (const entry of runtime?.data ?? []) {
+      if (entry.value === '' || entry.kind === 'object') continue;
+      const requestInfo =
+        runtime?.requests.find((request) => request.key === entry.requestKey) ?? null;
+      const request = requestInfo === null ? null : this.findRuntimeRequest(requestInfo);
+      const notes = [
+        entry.confidence === 'direct' ? 'Identidad del objeto JSON' : 'Asociación por contenido',
+      ];
+      if (request === null) notes.push('Petición no disponible en el búfer');
+      if (runtime?.note !== null && runtime?.note !== undefined) notes.push(runtime.note);
+      addProvenanceOccurrences(intervals, rawText, entry.value, {
+        kind: 'json',
+        label: 'JSON',
+        confidence: entry.confidence,
+        note: notes.join(' · '),
+        priority: entry.confidence === 'direct' ? 40 : 20,
+        source: `runtime:${entry.requestKey}:${entry.jsonPath}`,
+      });
+    }
+
+    for (const match of provenance.matches) {
+      if (match.value === '') continue;
+      const confidence = jsonMatchConfidence(match);
+      const notes = [`JSON · ${match.jsonPath}`];
+      if (match.bodyTruncated) notes.push('Cuerpo truncado');
+      addProvenanceOccurrences(intervals, rawText, match.value, {
+        kind: 'json',
+        label: 'JSON',
+        confidence,
+        note: notes.join(' · '),
+        priority: confidence === 'direct' ? 30 : 10,
+        source: `match:${match.requestId}:${match.origin}:${match.jsonPath}`,
+      });
+    }
+
+    for (const prop of element.textProps) {
+      addProvenanceOccurrences(intervals, rawText, prop.value, {
+        kind: 'frontend',
+        label: 'Frontend',
+        confidence: 'heuristic',
+        note: `Coincidencia con ${prop.component}.${prop.key}`,
+        priority: 5,
+        source: 'frontend',
+      });
+    }
+
+    const frontendEvidence =
+      element.textProps.length > 0 ||
+      element.dataValues.length > 0 ||
+      element.reactComponents.length > 0 ||
+      element.vueComponents.length > 0 ||
+      (runtime?.render !== null && runtime?.render !== undefined);
+    const resolved = resolveProvenanceIntervals(rawText, intervals, frontendEvidence);
+    inspector.applyProvenance(provenanceSegmentsFromText(rawText, textNodes, resolved));
+    this.rememberProvenanceValues([
+      ...this.runtimeProvenanceValues(runtime),
+      ...provenance.matches.map((match): ProvenanceValue => ({
+        value: match.value,
+        kind: 'json',
+        label: 'JSON',
+        confidence: jsonMatchConfidence(match),
+        requestKey: match.requestId,
+        jsonPath: match.jsonPath,
+        note: match.bodyTruncated
+          ? 'Coincidencia por contenido · cuerpo truncado'
+          : 'Coincidencia por contenido',
+      })),
+    ]);
+  }
+
+  private runtimeProvenanceValues(runtime: RuntimeProvenance | null): ProvenanceValue[] {
+    if (runtime === null) return [];
+    return buildProvenanceValues(runtime).map((value) => {
+      const info = runtime.requests.find((request) => request.key === value.requestKey) ?? null;
+      const request = info === null ? null : this.findRuntimeRequest(info);
+      const notes = [value.note ?? 'Procedencia JSON'];
+      if (request === null) notes.push('Petición no disponible en el búfer');
+      return {
+        ...value,
+        requestKey: request?.id ?? null,
+        note: notes.join(' · '),
+      };
+    });
+  }
+
+  private rememberProvenanceValues(values: readonly ProvenanceValue[]): void {
+    let changed = false;
+    for (const value of values) {
+      if (value.value === '') continue;
+      const key = [value.value, value.kind, value.requestKey ?? '', value.jsonPath ?? ''].join(
+        '\u0000',
+      );
+      const globalValue: ProvenanceValue = {
+        ...value,
+        confidence: 'heuristic',
+        note:
+          value.confidence === 'direct'
+            ? 'Coincidencia global por contenido; la identidad directa se limita al elemento inspeccionado'
+            : value.note,
+      };
+      const existing = this.provenanceValues.get(key);
+      if (
+        existing !== undefined &&
+        existing.kind === globalValue.kind &&
+        existing.label === globalValue.label &&
+        existing.note === globalValue.note
+      ) {
+        continue;
+      }
+      this.provenanceValues.set(key, globalValue);
+      changed = true;
+    }
+    if (changed) this.syncProvenanceView();
+  }
+
+  private clearProvenanceValues(): void {
+    this.provenanceValues.clear();
+    this.jsonProvenanceValues.clear();
+    this.jsonProvenanceDirty = true;
+    this.inspector?.clearProvenance();
   }
 
   private recordRuntimeResolution(
@@ -2761,9 +3842,12 @@ export class BrowserController {
         return;
       }
       const requestInfo = runtime?.requestInfo ?? null;
-      const identity = (runtime !== null && runtime.request !== null) || requestInfo !== null;
+      // Identidad (direct) solo si la procedencia de página mapeó una petición
+      // capturada real. Si la petición usada viene del respaldo por contenido, el
+      // enlace es heurístico aunque la página haya etiquetado datos por identidad.
+      const identity = runtime !== null && runtime.request !== null;
       const render = runtime?.render ?? element.runtime?.renderSources[0] ?? null;
-      const entry = runtime?.data ?? runtime?.entries[0] ?? null;
+      const entry = identity ? (runtime?.data ?? runtime?.entries[0] ?? null) : null;
       const match = provenance.matches[0] ?? null;
       const basis: RuntimeLinkBasis = identity
         ? 'identity'
@@ -2858,9 +3942,15 @@ export class BrowserController {
     const query = element.text;
     const count = this.buffer?.count ?? 0;
     const runtime = this.runtimeLink(element);
-    const runtimeHasData = runtime !== null && runtime.entries.length > 0;
-    const dataValues = runtimeHasData ? [] : element.dataValues.map((entry) => entry.value);
-    const dataHints = runtimeHasData
+    // El respaldo por contenido solo se suprime cuando la procedencia de página ya
+    // resolvió una petición capturada o una ruta. Si tiene datos pero no logró
+    // mapearlos (la petición salió del búfer o no casa con el índice), el respaldo
+    // numérico aún puede dibujar la cadena desde el texto del elemento; sin esto la
+    // celda queda con un enlace muerto y «Ver interacciones» no alcanza su SQL.
+    const runtimeResolved =
+      runtime !== null && (runtime.request !== null || runtime.route !== null);
+    const dataValues = runtimeResolved ? [] : element.dataValues.map((entry) => entry.value);
+    const dataHints = runtimeResolved
       ? []
       : element.dataValues.map((entry) => ({
           value: entry.value,
@@ -2889,7 +3979,7 @@ export class BrowserController {
       return cached.value;
     }
 
-    const matches = runtimeHasData
+    const matches = runtimeResolved
       ? []
       : query === null && dataValues.length === 0
         ? []
@@ -4318,6 +5408,7 @@ export class BrowserController {
   }
 
   private phaseForStartedAt(session: InspectionSession, startedAt: number): InspectionRequestPhase {
+    if (session.source === 'code') return 'background';
     const clickedAtCdp = this.toCdpTime(session.clickedAt) ?? session.clickedAt;
     if (startedAt < clickedAtCdp - INSPECTION_LEEWAY_MS) return 'background';
     if (startedAt > clickedAtCdp + INSPECTION_WINDOW_MS) return 'background';
@@ -4342,20 +5433,11 @@ export class BrowserController {
     initiator: RequestInitiator | null | undefined,
     handler: InspectionHandler | null,
   ): InspectionCorrelation {
-    if (
-      handler === null ||
-      handler.url === null ||
-      handler.line === null ||
-      handler.column === null
-    ) {
+    if (handler === null) {
       return 'heuristic';
     }
     for (const frame of initiator?.frames ?? []) {
-      if (
-        frame.url === handler.url &&
-        frame.line === handler.line &&
-        frame.column === handler.column
-      ) {
+      if (sameSourceLocation(frame, handler)) {
         return 'direct';
       }
     }
@@ -4645,7 +5727,7 @@ export class BrowserController {
       lastAt: null,
     };
     this.updateFlowWindows();
-    this.scheduleDataPush();
+    this.scheduleDataPush('json');
     if (!info.ok) {
       this.recordActivity({
         category: 'backend',
@@ -4678,14 +5760,11 @@ export class BrowserController {
     this.jsonMovements += 1;
     if (body !== null) this.jsonBodies += 1;
     this.jsonLastAt = execution.at;
-    if (this.runtimeJson.size > 2000) {
-      const excess = this.runtimeJson.size - 2000;
-      let removed = 0;
-      for (const oldKey of this.runtimeJson.keys()) {
-        this.runtimeJson.delete(oldKey);
-        removed += 1;
-        if (removed >= excess) break;
-      }
+    // Al repetir un movimiento pasa a ser el más reciente para el descarte.
+    if (previous !== undefined) this.runtimeJson.delete(key);
+    else if (this.runtimeJson.size >= 2000) {
+      const oldest = this.runtimeJson.keys().next();
+      if (!oldest.done) this.runtimeJson.delete(oldest.value);
     }
     this.runtimeJson.set(key, {
       id: previous?.id ?? `json-${String(++this.jsonRuntimeSequence)}`,
@@ -4703,7 +5782,7 @@ export class BrowserController {
       truncated:
         execution.truncated || (body?.truncated ?? false) || (previous?.truncated ?? false),
     });
-    this.scheduleDataPush();
+    this.scheduleDataPush('json');
     if (!this.runtimeJsonActivitySeen.has(key)) {
       this.runtimeJsonActivitySeen.add(key);
       if (this.runtimeJsonActivitySeen.size > 500) this.runtimeJsonActivitySeen.clear();
@@ -4984,14 +6063,11 @@ export class BrowserController {
   private inspectionResult(execution: CapturedSqlExecution): InspectionSqlResult | null {
     const sample = execution.sample;
     if (sample === null) return null;
-    return {
-      columns: [...sample.columns],
-      rows: sample.rows.map((row) => [...row]),
-      rowCount: sample.rowCount,
-      truncated: sample.truncated,
+    return cloneInspectionSqlResult({
+      ...sample,
       observedAt: execution.at,
       driver: execution.driver,
-    };
+    });
   }
 
   private primaryFrame(execution: CapturedSqlExecution): RelativeFrame | null {
@@ -5029,7 +6105,7 @@ export class BrowserController {
     ) {
       return null;
     }
-    return relative.split(path.sep).join('/');
+    return toPosixPath(relative);
   }
 
   private readBackendSource(route: StaticRoute): BackendSource {
@@ -5056,7 +6132,7 @@ export class BrowserController {
   }
 
   private syncInspectorRoutes(): void {
-    if (this.runtime === null) return;
+    if (!this.inspectionEnabled || this.runtime === null) return;
     void this.runtime.setRoutes(this.routes.all()).catch((error: unknown) => {
       this.log.warn('No se pudieron sincronizar los puntos de parada', {
         message: error instanceof Error ? error.message : String(error),
@@ -5440,8 +6516,11 @@ export class BrowserController {
       this.state = { ...this.state, requestCount: buffer.count };
       if (requests.length > 0) {
         this.send({ type: 'requests', requests, requestCount: buffer.count });
+        this.sendChromeState();
         this.markFlowDirty();
-        this.scheduleDataPush();
+        this.scheduleDataPush('requests');
+        this.jsonProvenanceDirty = true;
+        if (this.inspectionEnabled) this.syncProvenanceView();
       }
     }
     this.flushActivity();
@@ -5507,6 +6586,7 @@ export class BrowserController {
     this.activity = [];
     this.pendingActivity = [];
     this.runtimeSqlActivitySeen.clear();
+    this.runtimeJsonActivitySeen.clear();
     this.send({ type: 'activity-cleared' });
     this.clearConsole();
   }
@@ -5536,36 +6616,39 @@ export class BrowserController {
   }
 
   private sendChromeState(): void {
-    const window = this.chromeWindow;
     const view = this.view;
-    if (
-      window === null ||
-      window.isDestroyed() ||
-      !this.chromeReady ||
-      view === null ||
-      view.webContents.isDestroyed()
-    ) {
-      return;
-    }
+    if (this.chromeReady.size === 0 || view === null || view.webContents.isDestroyed()) return;
+    this.syncCount();
     const contents = view.webContents;
     const rawUrl = contents.getURL();
-    const url =
-      rawUrl !== '' && rawUrl !== 'about:blank' ? rawUrl : (this.state.config?.frontend.url ?? '');
+    const url = maskUrl(
+      rawUrl !== '' && rawUrl !== 'about:blank' ? rawUrl : (this.state.config?.frontend.url ?? ''),
+    );
+    const inspector = this.shellInspectorState();
     const chromeState: BrowserChromeState = {
       url,
       title: this.state.title ?? '',
       loading: this.state.loading,
       captureActive: this.state.captureActive,
       inspectionEnabled: this.state.inspectionEnabled,
-      hoverTipPinned: this.hoverTipPinned,
+      hoverTipPinned: this.preferences.provenanceActivation === 'always',
       canGoBack: contents.navigationHistory.canGoBack(),
       canGoForward: contents.navigationHistory.canGoForward(),
       message: this.state.error,
+      connected: this.state.connected,
+      requestCount: this.state.requestCount,
+      frontendLaunched: this.frontendLauncher?.isRunning() === true,
+      backendLaunched: this.backendLauncher?.isRunning() === true,
+      panelVisible: this.state.inspectionEnabled && !inspector.hidden,
+      panelDetached: inspector.detached,
     };
-    window.webContents.send(BROWSER_CHROME_CHANNELS.state, chromeState);
+    for (const chrome of this.chromeReady) {
+      if (!chrome.isDestroyed()) chrome.send(BROWSER_CHROME_CHANNELS.state, chromeState);
+    }
   }
 
   private emitState(): void {
+    if (this.flowDirty && !this.state.loading) this.scheduleFlowRefresh();
     this.send({ type: 'state', state: { ...this.state } });
     this.sendChromeState();
   }
@@ -5576,18 +6659,28 @@ export class BrowserController {
     const contents = window.webContents;
     if (contents.isDestroyed()) return;
     contents.send(IPC_CHANNELS.browserEvent, event);
+    this.options.broadcastBrowserEvent?.(event);
   }
 
-  private teardownConnection(): void {
+  private teardownConnection(): boolean {
+    this.pendingMapCloseAction = 'disconnect';
+    if (this.mapDirtyPaths.length > 0 && this.inspectWindow.close()) return false;
+    if (this.panelDirtyPaths.length > 0) {
+      this.sendPanelCloseBlocked();
+      return false;
+    }
+    this.inspectWindow.close();
+    this.mapDirtyPaths = [];
+    this.pendingMapCloseAction = null;
     this.securityGeneration += 1;
     this.firstPartyUrls.clear();
     const securityReport = this.security.reset();
     this.send({ type: 'security', report: securityReport });
     this.resetFlow();
-    this.inspectWindow.close();
     this.dismissCard();
     this.inspectionSession = null;
     this.hoverProvenanceCache.clear();
+    this.clearProvenanceValues();
     this.lastRuntimeStatus = null;
     this.setShiftHeld(false);
     this.activitySequence = 0;
@@ -5597,6 +6690,7 @@ export class BrowserController {
     runtime?.dispose();
     this.panelRuntime = { ...OFF_RUNTIME };
 
+    this.launchError = null;
     const frontendLauncher = this.frontendLauncher;
     this.frontendLauncher = null;
     frontendLauncher?.stop();
@@ -5613,8 +6707,12 @@ export class BrowserController {
 
     const view = this.view;
     this.view = null;
+    this.observationDocument += 1;
     const panelView = this.panelView;
     this.panelView = null;
+    this.panelDirtyPaths = [];
+    this.panelCodeAction?.(false);
+    this.panelCodeAction = null;
     this.buffer = null;
     this.pending.clear();
     this.redirects.clear();
@@ -5625,20 +6723,28 @@ export class BrowserController {
     }
 
     const chromeWindow = this.chromeWindow;
+    const chromeView = this.chromeView;
+    const inspectorWindow = this.inspectorWindow;
     this.chromeWindow = null;
-    this.chromeReady = false;
+    this.chromeView = null;
+    this.chromeReady.clear();
+    this.inspectorWindow = null;
+    this.inspectorWindowReattaching = true;
     const host = chromeWindow ?? this.window ?? this.getWindow();
+    const panelHost = inspectorWindow ?? host;
 
     if (panelView !== null) {
-      if (host !== null && !host.isDestroyed()) {
+      if (panelHost !== null && !panelHost.isDestroyed()) {
         try {
-          host.contentView.removeChildView(panelView);
+          panelHost.contentView.removeChildView(panelView);
         } catch {
           this.log.warn('No se pudo retirar el panel de inspección');
         }
       }
-      this.panel.dispose();
     }
+    this.panel.dispose();
+    if (inspectorWindow !== null && !inspectorWindow.isDestroyed()) inspectorWindow.destroy();
+    if (this.shellInspectorState().detached) this.options.onInspectorClosed?.();
 
     if (view !== null) {
       try {
@@ -5662,8 +6768,20 @@ export class BrowserController {
       }
     }
 
+    if (chromeView !== null) {
+      try {
+        if (host !== null && !host.isDestroyed()) host.contentView.removeChildView(chromeView);
+      } catch {
+        this.log.warn('No se pudo retirar la barra integrada del navegador');
+      }
+      if (!chromeView.webContents.isDestroyed()) {
+        chromeView.webContents.close({ waitForBeforeUnload: false });
+      }
+    }
     if (chromeWindow !== null && !chromeWindow.isDestroyed()) {
       chromeWindow.destroy();
     }
+    this.inspectorWindowReattaching = false;
+    return true;
   }
 }

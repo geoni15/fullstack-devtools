@@ -1,11 +1,11 @@
 import fs from 'node:fs';
 import http from 'node:http';
-import net, { type AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { _electron as electron, type ElectronApplication, type Page } from 'playwright';
 import { expect, test } from '@playwright/test';
+import { closeServer, freePort, startServer, waitFor } from './server-utils';
 
 const appDir = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 
@@ -37,58 +37,10 @@ interface ViewContents {
   debugger: { sendCommand(method: string, params: unknown): Promise<unknown> };
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const port = (server.address() as AddressInfo).port;
-      server.close(() => resolve(port));
-    });
-  });
-}
-
-async function waitFor(
-  check: () => Promise<boolean>,
-  label: string,
-  timeout = 20_000,
-): Promise<void> {
-  const deadline = Date.now() + timeout;
-  while (Date.now() < deadline) {
-    try {
-      if (await check()) return;
-    } catch {
-      // El recurso aún no responde; se reintenta.
-    }
-    await sleep(100);
-  }
-  throw new Error(`Tiempo de espera agotado: ${label}`);
-}
-
 function backendResponds(backendUrl: string): Promise<boolean> {
   return fetch(`${backendUrl}/api/clientes`, { signal: AbortSignal.timeout(1000) })
     .then((response) => response.ok)
     .catch(() => false);
-}
-
-function startServer(server: http.Server): Promise<number> {
-  return new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const address = server.address() as AddressInfo;
-      resolve(address.port);
-    });
-  });
-}
-
-function closeServer(server: http.Server): Promise<void> {
-  return new Promise((resolve) => {
-    server.close(() => resolve());
-  });
 }
 
 async function startFixture(workspaceDir: string): Promise<Fixture> {
@@ -274,7 +226,7 @@ test.beforeAll(async () => {
     env: launchEnv(),
   });
   page = await electronApp.firstWindow();
-  await expect(page.getByRole('button', { name: 'Abrir carpeta' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Archivo', exact: true })).toBeVisible();
 
   await electronApp.evaluate(async ({ dialog }, rootPath: string) => {
     const stubbed = dialog as unknown as {
@@ -320,32 +272,48 @@ test('el renderer no expone Node, require ni canales IPC en bruto', async () => 
   expect(exposed.moduleType).toBe('undefined');
   expect(exposed.hasIpcRenderer).toBe(false);
   expect(exposed.apiKeys).toEqual([
+    'attachShellTool',
     'clearBrowserRequests',
     'configureBrowser',
+    'detachShellTool',
     'detectProjectSetup',
     'disconnectBrowser',
     'focusBrowserWindow',
     'getBrowserSnapshot',
+    'getShellState',
     'getState',
     'loadStoredSetup',
     'onBrowserEvent',
+    'onMapData',
+    'onMapJsonData',
+    'onMapRequestData',
+    'onMapToolState',
     'onRevealLocation',
+    'onShellState',
+    'onShellToolClosed',
     'onWorkspaceChanged',
     'openWorkspace',
     'readFile',
+    'readyMapTools',
     'reloadBrowser',
     'revealCode',
     'saveFile',
     'saveStoredSetup',
     'scanBrowserSecurity',
+    'sendMapToolCommand',
     'setBrowserBounds',
     'setBrowserInspection',
+    'setMapBounds',
+    'setShellPreferences',
+    'setShellTool',
+    'setShellView',
   ]);
   expect(exposed.csp).toContain("default-src 'none'");
 });
 
 test('abre una carpeta, muestra el árbol e ignora node_modules y .git', async () => {
-  await page.getByRole('button', { name: 'Abrir carpeta' }).click();
+  await page.getByRole('button', { name: 'Archivo', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Abrir proyecto…', exact: true }).click();
 
   await expect(page.getByTestId('tree-file-README.md')).toBeVisible();
   await expect(page.getByTestId('tree-dir-src')).toBeVisible();
@@ -367,7 +335,7 @@ test('abre un archivo en Monaco y permite editarlo sin guardar hasta Ctrl+S', as
   await page.keyboard.press('x');
   await page.waitForTimeout(300);
 
-  await expect(page.locator('.view-lines')).toContainText(`${MARKER}xx`);
+  await expect(page.locator('.view-lines')).toContainText(`export const MARCADOR = '${MARKER}';xx`);
   await expect(page.locator('.editor-dirty')).toHaveText('Sin guardar');
 });
 
@@ -424,6 +392,10 @@ function pageViewInfo(): Promise<ChildViewInfo | null> {
 
 function panelViewInfo(): Promise<ChildViewInfo | null> {
   return childViews().then((views) => views.find((view) => view.title === 'Inspección') ?? null);
+}
+
+function mapViewInfo(): Promise<ChildViewInfo | null> {
+  return childViews().then((views) => views.find((view) => view.title === 'Mapa de flujo') ?? null);
 }
 
 function panelEval<T>(source: string): Promise<T | null> {
@@ -528,6 +500,12 @@ function windowTitles(): Promise<string[]> {
   );
 }
 
+async function disconnectFromChrome(): Promise<void> {
+  const chromePage = await waitForWindowPage('#session');
+  await chromePage.locator('#session').click();
+  await chromePage.locator('#session-disconnect').click();
+}
+
 function clickPageElement(selector: string): Promise<void> {
   return electronApp.evaluate(async ({ BrowserWindow }, target: string) => {
     for (const win of BrowserWindow.getAllWindows()) {
@@ -595,16 +573,15 @@ test('F1/F2: conecta en ventana separada con barra de direcciones y captura N0',
   await page.getByTestId('connect-submit').click();
   const browserPage = await waitForWindowPage('#url');
 
-  await expect(page.getByTestId('app-toolbar')).toBeVisible();
-  await expect(page.getByTestId('app-mode')).toHaveText('VENTANA');
-  await expect(page.getByTestId('app-launch')).toHaveText('BACKEND LANZADO');
+  await expect(browserPage.getByRole('button', { name: 'Recargar', exact: true })).toBeVisible();
+  await expect(browserPage.locator('#session')).toBeVisible();
   await expect(page.getByTestId('app-window-panel')).toBeVisible();
+  await browserPage.locator('#session').click();
+  await expect(browserPage.locator('#session-backend')).toHaveText('Lanzado');
+  await browserPage.keyboard.press('Escape');
   await waitFor(() => backendResponds(launchedBackendUrl), 'backend lanzado por la app');
   await expect(browserPage.locator('#url')).toHaveValue(
     new RegExp(`127\\.0\\.0\\.1:${String(fixture.frontendPort)}`),
-  );
-  await expect(page.locator('.statusbar')).toContainText(
-    `→ 127.0.0.1:${String(fixture.backendPort)}`,
   );
 
   const pageView = await pageViewInfo();
@@ -622,12 +599,12 @@ test('F1/F2: conecta en ventana separada con barra de direcciones y captura N0',
   expect(await windowTitles()).not.toContain('Inspección');
   expect(await browserWindowCount()).toBe(2);
 
-  await expect.poll(() => panelText('#runtime-status'), { timeout: 20_000 }).toBe('INSPECTOR ON');
+  await expect.poll(() => panelText('#runtime-status'), { timeout: 20_000 }).toBe('Node conectado');
   await expect
     .poll(() => panelText('#runtime-message'), { timeout: 20_000 })
     .toContain('1 ruta marcada');
 
-  await page.getByTestId('app-reload').click();
+  await browserPage.locator('#reload').click();
 
   await page.getByTestId('bottom-tab-peticiones').click();
   await page.getByTestId('filter-backend').click();
@@ -697,6 +674,35 @@ test('F2: el clic abre el panel fijo con la función, sus líneas y la ejecució
       { timeout: 15_000 },
     )
     .toContain('cargarClientes');
+  expect(
+    await panelEval<{
+      same: boolean;
+      readOnly: boolean;
+      selection: boolean;
+      scroll: boolean;
+    }>(`(() => {
+      const original = document.querySelector('#handler-code textarea');
+      const toggle = document.getElementById('handler-code-toggle');
+      if (!(original instanceof HTMLTextAreaElement) || !(toggle instanceof HTMLButtonElement)) {
+        return { same: false, readOnly: false, selection: false, scroll: false };
+      }
+      original.focus();
+      original.setSelectionRange(4, 18);
+      original.scrollTop = 40;
+      const selectionStart = original.selectionStart;
+      const selectionEnd = original.selectionEnd;
+      const scrollTop = original.scrollTop;
+      toggle.click();
+      toggle.click();
+      const editor = document.querySelector('#handler-code textarea');
+      return {
+        same: editor === original,
+        readOnly: editor instanceof HTMLTextAreaElement && editor.readOnly,
+        selection: editor instanceof HTMLTextAreaElement && editor.selectionStart === selectionStart && editor.selectionEnd === selectionEnd,
+        scroll: editor instanceof HTMLTextAreaElement && editor.scrollTop === scrollTop,
+      };
+    })()`),
+  ).toEqual({ same: true, readOnly: true, selection: true, scroll: true });
   await expect.poll(() => panelText('#endpoint'), { timeout: 15_000 }).toBe('GET /api/clientes');
   const requestTime = await panelEval<string | null>(
     'document.querySelector("#requests .time")?.textContent ?? null',
@@ -720,7 +726,6 @@ test('F2: el clic abre el panel fijo con la función, sus líneas y la ejecució
     .poll(() => panelText('#response-body'), { timeout: 20_000 })
     .toContain('"nombre": "Ana"');
 
-  await expect.poll(() => panelText('#level'), { timeout: 25_000 }).toBe('N2');
   await expect
     .poll(() => panelText('#execution-loc'), { timeout: 25_000 })
     .toContain('listarClientes · backend/server.js:');
@@ -847,37 +852,58 @@ test('Registro: log cronológico con filtros y peticiones en pestaña propia', a
 });
 
 test('Mapa: alterna orden cronológico, estructural y jerárquico por archivo', async () => {
-  await panelEval('document.getElementById("map-toggle")?.click()');
+  await page.getByTestId('view-map').click();
   const mapPage = await waitForWindowPage('#map-order-structural');
 
-  await expect(mapPage.locator('#map-order-structural')).toBeVisible();
+  await expect(mapPage.locator('#map-order-structural')).toBeAttached();
+  await expect(mapPage.locator('#map-traces')).toHaveCount(0);
+  await expect(mapPage.locator('#map-detail')).toHaveCount(0);
+  await mapPage.locator('#map-filters-toggle').click();
+  await expect(mapPage.locator('#map-filters-popover')).toBeVisible();
+  await mapPage.keyboard.press('Escape');
+  await expect(mapPage.locator('#map-filters-popover')).toBeHidden();
+  await mapPage.locator('#map-help-toggle').click();
+  await expect(mapPage.locator('#map-help-popover')).toBeVisible();
+  await mapPage.keyboard.press('Escape');
+  await expect(mapPage.locator('#map-help-popover')).toBeHidden();
   await expect
     .poll(
       async () => {
         const stats = await mapPage.locator('#map-stats').innerText();
-        const match = /(\d+) archivos/.exec(stats);
+        const match = /(\d+) archivos?\b/.exec(stats);
         return match === null ? 0 : Number(match[1]);
       },
       { timeout: 20_000 },
     )
     .toBeGreaterThan(0);
 
+  if (!(await mapPage.locator('#map-order-structural').isVisible())) {
+    await mapPage.locator('#map-help-toggle').click();
+  }
+  await expect(mapPage.locator('#map-order-structural')).toBeVisible();
   await mapPage.locator('#map-order-structural').click();
   await expect(mapPage.locator('#map-order-structural')).toHaveAttribute('aria-pressed', 'true');
   await expect(mapPage.locator('#map-status')).toContainText('Orden estructural');
-  await expect(mapPage.locator('.flow-layer-label').first()).toContainText('ARCHIVO');
+  await expect(mapPage.locator('.axis-label').first()).toContainText('ARCHIVO');
 
   await mapPage.locator('#map-order-hierarchy').click();
   await expect(mapPage.locator('#map-order-hierarchy')).toHaveAttribute('aria-pressed', 'true');
   await expect(mapPage.locator('#map-status')).toContainText('Orden jerárquico');
-  await expect(mapPage.locator('.flow-layer-label').first()).toContainText('NIVEL 0');
+  await expect(mapPage.locator('.axis-label').first()).toContainText('NIVEL 0');
 
   await mapPage.locator('#map-order-chrono').click();
   await expect(mapPage.locator('#map-order-chrono')).toHaveAttribute('aria-pressed', 'true');
   await expect(mapPage.locator('#map-status')).not.toContainText('Orden estructural');
 
-  await mapPage.locator('#map-page').click();
-  await expect.poll(() => browserWindowCount()).toBe(2);
+  await page.getByRole('button', { name: 'Ventana', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Desprender mapa', exact: true }).click();
+  await expect.poll(() => browserWindowCount()).toBe(3);
+  await expect(mapPage.locator('#map-order-chrono')).toHaveAttribute('aria-pressed', 'true');
+  await expect
+    .poll(() =>
+      mapPage.locator('body').evaluate((body) => body.classList.contains('map-canvas-only')),
+    )
+    .toBe(true);
 });
 
 test('F2: la inspección OFF oculta el panel, la página recupera el ancho y desconectar cierra las vistas', async () => {
@@ -893,10 +919,38 @@ test('F2: la inspección OFF oculta el panel, la página recupera el ancho y des
 
   await chromePage.locator('#inspect').click();
   await expect.poll(async () => (await panelViewInfo())?.visible ?? null).toBe(false);
-  await expect(chromePage.locator('#inspect')).toHaveText('Inspección OFF');
+  await expect.poll(async () => (await mapViewInfo())?.visible ?? null).toBe(false);
+  await expect(chromePage.locator('#inspect')).toHaveText('Inspección inactiva');
+  await expect(chromePage.locator('#inspect')).toHaveAttribute('aria-pressed', 'false');
   const withoutPanel = await pageViewInfo();
   expect(withoutPanel?.bounds.width ?? 0).toBeGreaterThan(withPanel?.bounds.width ?? 0);
   expect(await pageViewEvaluate('window.innerWidth')).toBeGreaterThan(innerWidthWithPanel);
+
+  await page.getByTestId('bottom-tab-seguridad').click();
+  await expect(page.getByTestId('security-rescan')).toBeDisabled();
+  await expect(page.getByTestId('security-rescan')).toHaveText('Activa inspección');
+  await expect(page.getByTestId('security-panel')).toContainText('Activa la inspección');
+  const securityScan = await page.evaluate(async () => {
+    const api = (
+      window as typeof window & {
+        bdt: {
+          scanBrowserSecurity(): Promise<{
+            ok: boolean;
+            value?: { status: string; error: string | null };
+          }>;
+        };
+      }
+    ).bdt;
+    return api.scanBrowserSecurity();
+  });
+  expect(securityScan).toMatchObject({
+    ok: true,
+    value: {
+      status: 'error',
+      error: expect.stringContaining('Activa la inspección'),
+    },
+  });
+  await page.getByTestId('bottom-tab-registro').click();
 
   await clickPageElement('#cargar');
   await page.waitForTimeout(800);
@@ -905,12 +959,19 @@ test('F2: la inspección OFF oculta el panel, la página recupera el ancho y des
 
   await chromePage.locator('#inspect').click();
   await expect.poll(async () => (await panelViewInfo())?.visible ?? null).toBe(true);
-  await expect(chromePage.locator('#inspect')).toHaveText('Inspección ON');
+  await expect(chromePage.locator('#inspect')).toHaveText('Inspección activa');
+  await expect(chromePage.locator('#inspect')).toHaveAttribute('aria-pressed', 'true');
   expect(await pageViewEvaluate('window.innerWidth')).toBe(innerWidthWithPanel);
-  await expect.poll(() => panelText('#level'), { timeout: 10_000 }).toBe('N0');
+  await expect.poll(() => panelText('#runtime-status'), { timeout: 10_000 }).toBe('Node conectado');
 
-  await page.getByTestId('app-disconnect').click();
+  await page.getByTestId('bottom-tab-seguridad').click();
+  await expect(page.getByTestId('security-rescan')).toBeEnabled();
+  await page.getByTestId('bottom-tab-registro').click();
+
+  await disconnectFromChrome();
+  await expect(page.getByTestId('view-app')).toHaveAttribute('aria-pressed', 'true');
   await expect(page.getByTestId('app-connect-form')).toBeVisible();
+  await expect(page.getByText('Conectar una aplicación web', { exact: true })).toBeVisible();
   await expect.poll(() => browserWindowCount()).toBe(1);
   expect(await pageViewChildrenCount()).toBe(0);
   await expect.poll(() => backendResponds(launchedBackendUrl), { timeout: 15_000 }).toBe(false);
@@ -921,6 +982,8 @@ test('F1: el modo integrado sigue disponible', async () => {
     throw new Error('El fixture HTTP no se inició.');
   }
   const launchedBackendUrl = fixture.backendUrl;
+  await page.getByTestId('view-app').click();
+  await expect(page.getByTestId('app-connect-form')).toBeVisible();
   await page.getByTestId('frontend-url').fill('http://127.0.0.1');
   await page.getByTestId('frontend-port').fill(String(fixture.frontendPort));
   await page.getByTestId('backend-url').fill('http://127.0.0.1');
@@ -929,10 +992,12 @@ test('F1: el modo integrado sigue disponible', async () => {
   await page.getByTestId('mode-embedded').check();
   await page.getByTestId('connect-submit').click();
 
-  await expect(page.getByTestId('app-mode')).toHaveText('INTEGRADO');
-  await expect(page.getByTestId('app-launch')).toHaveText('BACKEND LANZADO');
   await expect(page.getByTestId('app-frame-host')).toBeVisible();
   expect(await browserWindowCount()).toBe(1);
+  const chromePage = await waitForWindowPage('#inspect');
+  await chromePage.locator('#session').click();
+  await expect(chromePage.locator('#session-backend')).toHaveText('Lanzado');
+  await chromePage.keyboard.press('Escape');
   await waitFor(() => backendResponds(launchedBackendUrl), 'backend lanzado por la app');
   expect(await pageViewUrl()).toBe(`${fixture.frontendUrl}/`);
   const probes = await pageViewEvaluate(
@@ -944,7 +1009,7 @@ test('F1: el modo integrado sigue disponible', async () => {
     bdtType: 'undefined',
   });
 
-  await page.getByTestId('app-disconnect').click();
+  await disconnectFromChrome();
   await expect(page.getByTestId('app-connect-form')).toBeVisible();
   expect(await pageViewChildrenCount()).toBe(0);
   await expect.poll(() => backendResponds(launchedBackendUrl), { timeout: 15_000 }).toBe(false);
@@ -975,7 +1040,6 @@ test('al cerrar la app se detiene el backend lanzado', async () => {
   await page.getByTestId('backend-port').fill(String(fixture.backendPort));
   await page.getByTestId('backend-command').fill('node backend/server.js');
   await page.getByTestId('connect-submit').click();
-  await expect(page.getByTestId('app-launch')).toHaveText('BACKEND LANZADO');
   await waitFor(() => backendResponds(launchedBackendUrl), 'backend lanzado por la app');
 
   await electronApp.close();

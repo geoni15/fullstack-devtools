@@ -1,3 +1,5 @@
+import { z } from 'zod';
+
 export interface BrowserEndpoint {
   url: string;
   origin: string;
@@ -540,6 +542,120 @@ export interface InspectionPanelState {
   mode: InspectionMode;
 }
 
+export interface InspectionCodeRange {
+  startLine: number;
+  startColumn: number;
+  endLine: number;
+  endColumn: number;
+}
+
+export interface InspectionCodeTreeNode {
+  id: number;
+  parentId: number | null;
+  nodeType: number;
+  name: string;
+  value: string | null;
+  attributes: Array<{ name: string; value: string }>;
+  childNodeCount: number;
+  children: InspectionCodeTreeNode[];
+}
+
+export interface InspectionCodeTreeResult {
+  rootId: number | null;
+  nodes: InspectionCodeTreeNode[];
+}
+
+export interface InspectionCodeCssProperty {
+  name: string;
+  value: string;
+  important: boolean;
+  implicit: boolean;
+  disabled: boolean;
+  styleSheetId: string | null;
+  range: InspectionCodeRange | null;
+}
+
+export interface InspectionCodeCssRule {
+  selector: string;
+  origin: string;
+  url: string | null;
+  styleSheetId: string | null;
+  properties: InspectionCodeCssProperty[];
+}
+
+export interface InspectionCodeQuad {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface InspectionCodeBoxModel {
+  content: InspectionCodeQuad[];
+  padding: InspectionCodeQuad[];
+  border: InspectionCodeQuad[];
+  margin: InspectionCodeQuad[];
+}
+
+export interface InspectionCodeListener {
+  type: string;
+  useCapture: boolean;
+  passive: boolean;
+  once: boolean;
+  scriptId: string | null;
+  lineNumber: number | null;
+  columnNumber: number | null;
+  handler: string | null;
+  originalHandler: string | null;
+}
+
+export interface InspectionCodeAccessibilityNode {
+  nodeId: number;
+  role: string | null;
+  name: string | null;
+  value: string | null;
+  description: string | null;
+}
+
+export interface InspectionCodeDetail {
+  outerHTML: string | null;
+  jsPath: string | null;
+  boxModel: InspectionCodeBoxModel | null;
+  matchedRules: InspectionCodeCssRule[];
+  computedStyles: Array<{ name: string; value: string }>;
+  listeners: InspectionCodeListener[];
+  accessibility: InspectionCodeAccessibilityNode[];
+}
+
+export type InspectionCodeAction =
+  | 'highlight'
+  | 'clear-highlight'
+  | 'scroll'
+  | 'edit-attribute'
+  | 'edit-text'
+  | 'edit-html'
+  | 'set-style-property'
+  | 'toggle-hidden'
+  | 'remove'
+  | 'duplicate'
+  | 'move'
+  | 'force-state';
+
+export type InspectionCodePseudoState = 'hover' | 'focus' | 'active' | 'focus-within' | 'focus-visible' | 'visited';
+
+export interface InspectionCodeCommand {
+  action: InspectionCodeAction;
+  nodeId?: number;
+  name?: string;
+  value?: string;
+  html?: string;
+  styleSheetId?: string;
+  range?: InspectionCodeRange;
+  parentId?: number;
+  beforeId?: number | null;
+  state?: InspectionCodePseudoState | null;
+}
+
 export const BROWSER_CHROME_CHANNELS = {
   ready: 'browser-chrome:ready',
   state: 'browser-chrome:state',
@@ -547,8 +663,13 @@ export const BROWSER_CHROME_CHANNELS = {
   back: 'browser-chrome:back',
   forward: 'browser-chrome:forward',
   reload: 'browser-chrome:reload',
+  clear: 'browser-chrome:clear',
+  disconnect: 'browser-chrome:disconnect',
   toggleInspection: 'browser-chrome:toggle-inspection',
   toggleHoverTip: 'browser-chrome:toggle-hover-tip',
+  togglePanel: 'browser-chrome:toggle-panel',
+  togglePanelDetached: 'browser-chrome:toggle-panel-detached',
+  preferences: 'browser-chrome:preferences',
 } as const;
 
 export const BROWSER_PANEL_CHANNELS = {
@@ -557,15 +678,64 @@ export const BROWSER_PANEL_CHANNELS = {
   selectRequest: 'browser-panel:select-request',
   setMode: 'browser-panel:set-mode',
   map: 'browser-panel:map',
+  codeTree: 'browser-panel:code-tree',
+  codeDetail: 'browser-panel:code-detail',
+  codeSelect: 'browser-panel:code-select',
+  codeCommand: 'browser-panel:code-command',
   mapData: 'browser-panel:map-data',
   jsonData: 'browser-panel:json-data',
   requestData: 'browser-panel:request-data',
   highlight: 'browser-panel:highlight',
   shift: 'browser-panel:shift',
   revealLocation: 'browser-panel:reveal-location',
-  mapDirty: 'browser-panel:map-dirty',
+  resize: 'browser-panel:resize',
+  detach: 'browser-panel:detach',
+  attach: 'browser-panel:attach',
   mapCloseBlocked: 'browser-panel:map-close-blocked',
+  mapCloseDecision: 'browser-panel:map-close-decision',
+  codeDirty: 'browser-panel:code-dirty',
+  codeAction: 'browser-panel:code-action',
+  codeResult: 'browser-panel:code-result',
+  preferences: 'browser-panel:preferences',
 } as const;
+
+export const BROWSER_PANEL_WIDTH_SCHEMA = z.number().int().min(160).max(1200);
+export const BROWSER_PANEL_CODE_NODE_SCHEMA = z.strictObject({
+  nodeId: z.number().int().positive().optional(),
+});
+export const BROWSER_PANEL_CODE_RANGE_SCHEMA = z.strictObject({
+  startLine: z.number().int().nonnegative(),
+  startColumn: z.number().int().nonnegative(),
+  endLine: z.number().int().nonnegative(),
+  endColumn: z.number().int().nonnegative(),
+});
+export const BROWSER_PANEL_CODE_COMMAND_SCHEMA = z.strictObject({
+  action: z.enum([
+    'highlight',
+    'clear-highlight',
+    'scroll',
+    'edit-attribute',
+    'edit-text',
+    'edit-html',
+    'set-style-property',
+    'toggle-hidden',
+    'remove',
+    'duplicate',
+    'move',
+    'force-state',
+  ]),
+  nodeId: z.number().int().positive().optional(),
+  name: z.string().min(1).max(120).optional(),
+  value: z.string().max(4_000_000).optional(),
+  html: z.string().max(4_000_000).optional(),
+  styleSheetId: z.string().min(1).max(200).optional(),
+  range: BROWSER_PANEL_CODE_RANGE_SCHEMA.optional(),
+  parentId: z.number().int().positive().optional(),
+  beforeId: z.number().int().positive().nullable().optional(),
+  state: z.enum(['hover', 'focus', 'active', 'focus-within', 'focus-visible', 'visited']).nullable().optional(),
+});
+export const BROWSER_PANEL_CODE_PATHS_SCHEMA = z.array(z.string().min(1).max(4096));
+export const BROWSER_PANEL_CODE_ACTION_SCHEMA = z.enum(['save', 'discard']);
 
 export interface BrowserChromeState {
   url: string;
@@ -576,5 +746,11 @@ export interface BrowserChromeState {
   hoverTipPinned: boolean;
   canGoBack: boolean;
   canGoForward: boolean;
+  connected: boolean;
+  requestCount: number;
+  frontendLaunched: boolean;
+  backendLaunched: boolean;
+  panelVisible: boolean;
+  panelDetached: boolean;
   message: string | null;
 }

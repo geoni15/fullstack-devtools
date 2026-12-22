@@ -1,3 +1,14 @@
+import {
+  CAPTURE_CLIP_SOURCE,
+  CAPTURE_MODULE_API_SOURCE,
+  CAPTURE_MODULE_BASES_SOURCE,
+  CAPTURE_MODULE_LOADERS_SOURCE,
+  CAPTURE_MODULE_LOAD_SOURCE,
+  CAPTURE_PARSE_FRAME_SOURCE,
+  CAPTURE_STACK_SOURCE,
+} from './capture-runtime';
+import { asRecord, cleanString as cleanText, finiteNumber } from '../guards';
+
 export interface CapturedJsonFrame {
   functionName: string | null;
   file: string;
@@ -105,10 +116,7 @@ export const JSON_CAPTURE_SOURCE = String.raw`
       if (hooks.indexOf(name) === -1) hooks.push(name);
     };
 
-    const clip = (value, max) => {
-      const text = String(value);
-      return text.length > max ? text.slice(0, max) : text;
-    };
+${CAPTURE_CLIP_SOURCE}
 
     const cleanPath = (value) => {
       if (typeof value !== 'string' || value === '') return null;
@@ -125,56 +133,9 @@ export const JSON_CAPTURE_SOURCE = String.raw`
       return (first === '{' || first === '[') && trimmed.length <= MAX_BODY * 8;
     };
 
-    const parseFrame = (line) => {
-      const text = line.trim();
-      if (text.indexOf('__bdt') !== -1) return null;
-      if (text.indexOf('node_modules') !== -1) return null;
-      if (text.indexOf('node:internal') !== -1) return null;
-      if (text.indexOf('(internal/') !== -1) return null;
-      let match = /^at (.+?) \((.+):(\d+):(\d+)\)$/.exec(text);
-      if (match !== null) {
-        return {
-          functionName: match[1],
-          file: match[2],
-          line: Number(match[3]),
-          column: Number(match[4]),
-        };
-      }
-      match = /^at (.+):(\d+):(\d+)$/.exec(text);
-      if (match !== null) {
-        return {
-          functionName: null,
-          file: match[1],
-          line: Number(match[2]),
-          column: Number(match[3]),
-        };
-      }
-      return null;
-    };
+${CAPTURE_PARSE_FRAME_SOURCE}
 
-    const captureStack = () => {
-      const frames = [];
-      try {
-        const stack = new Error().stack || '';
-        for (const line of stack.split('\n').slice(1)) {
-          const frame = parseFrame(line);
-          if (frame === null) continue;
-          if (frame.file.indexOf('node:') === 0) continue;
-          if (frame.file.indexOf('internal/') === 0) continue;
-          frames.push({
-            functionName:
-              frame.functionName === null ? null : clip(frame.functionName, 120),
-            file: clip(frame.file, 400),
-            line: frame.line,
-            column: frame.column,
-          });
-          if (frames.length >= 4) break;
-        }
-      } catch (error) {
-        void error;
-      }
-      return frames;
-    };
+${CAPTURE_STACK_SOURCE}
 
     const record = (kind, direction, method, path, status, body) => {
       try {
@@ -261,70 +222,13 @@ export const JSON_CAPTURE_SOURCE = String.raw`
       void error;
     }
 
-    const moduleApi = (() => {
-      try {
-        if (typeof process.getBuiltinModule === 'function') {
-          return process.getBuiltinModule('node:module');
-        }
-      } catch (error) {
-        void error;
-      }
-      try {
-        if (process.mainModule && process.mainModule.constructor) {
-          return process.mainModule.constructor;
-        }
-      } catch (error) {
-        void error;
-      }
-      return null;
-    })();
+${CAPTURE_MODULE_API_SOURCE}
 
-    const bases = [];
-    try {
-      if (process.argv && typeof process.argv[1] === 'string') bases.push(process.argv[1]);
-    } catch (error) {
-      void error;
-    }
-    try {
-      bases.push(process.cwd() + '/index.js');
-    } catch (error) {
-      void error;
-    }
+${CAPTURE_MODULE_BASES_SOURCE}
 
-    const loaders = [];
-    try {
-      if (typeof require === 'function') loaders.push(require);
-    } catch (error) {
-      void error;
-    }
-    try {
-      if (process.mainModule && typeof process.mainModule.require === 'function') {
-        loaders.push(process.mainModule.require.bind(process.mainModule));
-      }
-    } catch (error) {
-      void error;
-    }
-    if (moduleApi !== null && typeof moduleApi.createRequire === 'function') {
-      for (const base of bases) {
-        try {
-          loaders.push(moduleApi.createRequire(base));
-        } catch (error) {
-          void error;
-        }
-      }
-    }
+${CAPTURE_MODULE_LOADERS_SOURCE}
 
-    const load = (name) => {
-      for (const loader of loaders) {
-        try {
-          const module = loader(name);
-          if (module !== undefined && module !== null) return module;
-        } catch (error) {
-          void error;
-        }
-      }
-      return null;
-    };
+${CAPTURE_MODULE_LOAD_SOURCE}
 
     const bufferText = (value) => {
       try {
@@ -627,19 +531,6 @@ export const JSON_CAPTURE_SOURCE = String.raw`
 })()
 `;
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
-
-function cleanText(value: unknown, max: number): string | null {
-  if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  if (trimmed === '') return null;
-  return trimmed.length > max ? trimmed.slice(0, max) : trimmed;
-}
-
 function cleanStringList(value: unknown, max: number): string[] {
   if (!Array.isArray(value)) return [];
   const result: string[] = [];
@@ -668,9 +559,8 @@ function parseFrames(value: unknown): CapturedJsonFrame[] {
     if (record === null) continue;
     const file = cleanText(record.file, 400);
     if (file === null) continue;
-    const line = typeof record.line === 'number' && Number.isFinite(record.line) ? record.line : 0;
-    const column =
-      typeof record.column === 'number' && Number.isFinite(record.column) ? record.column : 0;
+    const line = finiteNumber(record.line) ?? 0;
+    const column = finiteNumber(record.column) ?? 0;
     frames.push({
       functionName: cleanText(record.functionName, 120),
       file,
@@ -712,11 +602,9 @@ export function parseCapturedJson(raw: string): CapturedJsonExecution[] {
     const kind = parseKind(record.kind);
     const body = cleanText(record.body, 16000);
     if (kind === null || body === null) continue;
-    const at = typeof record.at === 'number' && Number.isFinite(record.at) ? record.at : Date.now();
-    const status =
-      typeof record.status === 'number' && Number.isFinite(record.status)
-        ? Math.trunc(record.status)
-        : null;
+    const at = finiteNumber(record.at) ?? Date.now();
+    const statusValue = finiteNumber(record.status);
+    const status = statusValue === null ? null : Math.trunc(statusValue);
     executions.push({
       kind,
       direction: parseDirection(record.direction, kind),

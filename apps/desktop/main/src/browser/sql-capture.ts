@@ -1,3 +1,14 @@
+import {
+  CAPTURE_CLIP_SOURCE,
+  CAPTURE_MODULE_API_SOURCE,
+  CAPTURE_MODULE_BASES_SOURCE,
+  CAPTURE_MODULE_LOADERS_SOURCE,
+  CAPTURE_MODULE_LOAD_SOURCE,
+  CAPTURE_PARSE_FRAME_SOURCE,
+  CAPTURE_STACK_SOURCE,
+} from './capture-runtime';
+import { asRecord, cleanString as cleanText } from '../guards';
+
 export interface CapturedSqlFrame {
   functionName: string | null;
   file: string;
@@ -106,10 +117,7 @@ export const SQL_CAPTURE_SOURCE = String.raw`
     };
     globalThis.__bdtSqlCapture = state;
 
-    const clip = (value, max) => {
-      const text = String(value);
-      return text.length > max ? text.slice(0, max) : text;
-    };
+${CAPTURE_CLIP_SOURCE}
 
     const SAMPLE_ROWS = 12;
     const SAMPLE_COLUMNS = 24;
@@ -363,56 +371,9 @@ export const SQL_CAPTURE_SOURCE = String.raw`
       return value;
     };
 
-    const parseFrame = (line) => {
-      const text = line.trim();
-      if (text.indexOf('__bdt') !== -1) return null;
-      if (text.indexOf('node_modules') !== -1) return null;
-      if (text.indexOf('node:internal') !== -1) return null;
-      if (text.indexOf('(internal/') !== -1) return null;
-      const withFunction = /^at (.+?) \((.+):(\d+):(\d+)\)$/.exec(text);
-      if (withFunction !== null) {
-        return {
-          functionName: withFunction[1],
-          file: withFunction[2],
-          line: Number(withFunction[3]),
-          column: Number(withFunction[4]),
-        };
-      }
-      const bare = /^at (.+):(\d+):(\d+)$/.exec(text);
-      if (bare !== null) {
-        return {
-          functionName: null,
-          file: bare[1],
-          line: Number(bare[2]),
-          column: Number(bare[3]),
-        };
-      }
-      return null;
-    };
+${CAPTURE_PARSE_FRAME_SOURCE}
 
-    const captureStack = () => {
-      const frames = [];
-      try {
-        const stack = new Error().stack || '';
-        for (const line of stack.split('\n').slice(1)) {
-          const frame = parseFrame(line);
-          if (frame === null) continue;
-          if (frame.file.indexOf('node:') === 0) continue;
-          if (frame.file.indexOf('internal/') === 0) continue;
-          frames.push({
-            functionName:
-              frame.functionName === null ? null : clip(frame.functionName, 120),
-            file: clip(frame.file, 400),
-            line: frame.line,
-            column: frame.column,
-          });
-          if (frames.length >= 4) break;
-        }
-      } catch (error) {
-        void error;
-      }
-      return frames;
-    };
+${CAPTURE_STACK_SOURCE}
 
     const record = (driver, rawSql) => {
       try {
@@ -564,70 +525,13 @@ export const SQL_CAPTURE_SOURCE = String.raw`
       return true;
     };
 
-    const moduleApi = (() => {
-      try {
-        if (typeof process.getBuiltinModule === 'function') {
-          return process.getBuiltinModule('node:module');
-        }
-      } catch (error) {
-        void error;
-      }
-      try {
-        if (process.mainModule && process.mainModule.constructor) {
-          return process.mainModule.constructor;
-        }
-      } catch (error) {
-        void error;
-      }
-      return null;
-    })();
+${CAPTURE_MODULE_API_SOURCE}
 
-    const bases = [];
-    try {
-      if (process.argv && typeof process.argv[1] === 'string') bases.push(process.argv[1]);
-    } catch (error) {
-      void error;
-    }
-    try {
-      bases.push(process.cwd() + '/index.js');
-    } catch (error) {
-      void error;
-    }
+${CAPTURE_MODULE_BASES_SOURCE}
 
-    const loaders = [];
-    try {
-      if (typeof require === 'function') loaders.push(require);
-    } catch (error) {
-      void error;
-    }
-    try {
-      if (process.mainModule && typeof process.mainModule.require === 'function') {
-        loaders.push(process.mainModule.require.bind(process.mainModule));
-      }
-    } catch (error) {
-      void error;
-    }
-    if (moduleApi !== null && typeof moduleApi.createRequire === 'function') {
-      for (const base of bases) {
-        try {
-          loaders.push(moduleApi.createRequire(base));
-        } catch (error) {
-          void error;
-        }
-      }
-    }
+${CAPTURE_MODULE_LOADERS_SOURCE}
 
-    const load = (name) => {
-      for (const loader of loaders) {
-        try {
-          const module = loader(name);
-          if (module !== undefined && module !== null) return module;
-        } catch (error) {
-          void error;
-        }
-      }
-      return null;
-    };
+${CAPTURE_MODULE_LOAD_SOURCE}
 
     const packageOf = (file) => {
       if (typeof file !== 'string') return null;
@@ -925,19 +829,6 @@ export const SQL_CAPTURE_SOURCE = String.raw`
   }
 })()
 `;
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
-
-function cleanText(value: unknown, max: number): string | null {
-  if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  if (trimmed === '') return null;
-  return trimmed.length > max ? trimmed.slice(0, max) : trimmed;
-}
 
 function cleanStringList(value: unknown, max: number): string[] {
   if (!Array.isArray(value)) return [];

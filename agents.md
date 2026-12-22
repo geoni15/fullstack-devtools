@@ -30,24 +30,62 @@ reintroduzcas esas dependencias solo porque la spec las mencione.
 
 ## 2. Fronteras de proceso y ventanas
 
-| Superficie            | Contenido                                                                            | Preload                                      | Partición                    |
-| --------------------- | ------------------------------------------------------------------------------------ | -------------------------------------------- | ---------------------------- |
-| IDE principal         | `BrowserWindow` con React; editor Monaco editable con Ctrl+S                         | `preload.cjs`                                | por defecto                  |
-| Ventana del navegador | `WebContentsView` de la app inspeccionada + barra de dirección + panel de inspección | `browser-chrome.cjs`, `inspection-panel.cjs` | `bdt-inspector`, `bdt-panel` |
-| Ventana del mapa      | `BrowserWindow` con `UNIFIED_HTML` (data URL); mapa y datos unificados               | `unified.cjs`                                | `bdt-inspect`                |
+| Superficie            | Contenido                                                                                    | Preload                                      | Partición                    |
+| --------------------- | -------------------------------------------------------------------------------------------- | -------------------------------------------- | ---------------------------- |
+| IDE principal         | `BrowserWindow` con React; editor Monaco editable con Ctrl+S                                 | `preload.cjs`                                | por defecto                  |
+| Ventana del navegador | `WebContentsView` de la app inspeccionada + barra de dirección + panel de inspección         | `browser-chrome.cjs`, `inspection-panel.cjs` | `bdt-inspector`, `bdt-panel` |
+| Chrome integrado      | `WebContentsView` propio sobre el host del navegador; nunca contiene la página inspeccionada | `browser-chrome.cjs`                         | `bdt-chrome`                 |
+| Vista del mapa        | `WebContentsView` con `UNIFIED_HTML` (data URL), integrada en el IDE o en ventana host       | `unified.cjs`                                | `bdt-inspect`                |
 
 - La app inspeccionada no tiene preload, IPC, Node ni acceso al sistema de archivos. Corre con
   `sandbox`, `contextIsolation` y `nodeIntegration: false`; CDP se adjunta solo desde el main. El
   inspector por clic vive en un mundo aislado (`bdt-inspector-world`) y se recrea en cada
   navegación.
-- El panel de inspección va fijo a la derecha de la ventana del navegador. El mapa es una ventana
-  aparte para poder redimensionarla sin romper el layout del navegador.
+- Hay una sola barra superior de 40 px. `window-frame.ts` aplica Window Controls Overlay
+  (`hidden` + `titleBarOverlay`; `hiddenInset` en macOS) a todas las ventanas. La barra HTML usa
+  `titlebar-area-*`, `drag` solo en zonas vacías y `no-drag` en controles. Minimizar,
+  maximizar/restaurar y cerrar son nativos: no añadas IPC para imitarlos (ADR-082).
+- `ShellManager` es la única fuente de vista, visibilidad, geometría, acoplamiento y desprendido.
+  Las pestañas Aplicación/Mapa son la única navegación principal; el chrome del navegador es el único
+  dueño de dirección, historial, recarga, inspección, Shift/Siempre, limpieza, desconexión y panel.
+  El mapa no activa inspección ni contiene acciones del navegador.
+- Los ajustes de arranque se guardan por proyecto. La configuración global solo se usa sin
+  carpeta abierta. Si DevTools lanza Node con inspector, espera al inspector y al servicio web.
+  Al escribir un archivo se conserva el formulario de conexión (ADR-088).
+- El panel de inspección es la única implementación nativa del inspector: se acopla a la derecha,
+  se redimensiona desde su separador y se desprende moviendo la misma `panelView`, sin placeholder
+  React ni recarga. El mapa se integra en el IDE mediante una vista nativa y puede desprenderse en
+  una ventana host sin recrear su `WebContentsView`. El estado de posición, tamaño, visibilidad,
+  vista y tema vive en el main (`ShellState`, canales `shell:*`), validado con Zod.
+- El inspector abierto y acoplado se ajusta desde 400 px de ancho del navegador. Reserva al
+  menos 240 px a la página y 160 px al inspector. Por debajo de 400 px se oculta temporalmente.
+  El ajuste no sobrescribe el ancho preferido. «Sesión» usa la misma barra nativa de 40 px y
+  aparece como «Más» en anchos reducidos (ADR-087).
+- La cabecera del inspector usa un switch Normal/Código, no un botón Mapa. Código es una vista DOM
+  tipo Elements con expansión perezosa, atributos, estilos, computado, box model, listeners,
+  accesibilidad, HTML, ruta JS, edición y mutaciones explícitas. Opera solo con inspección activa;
+  `CSS` se habilita bajo demanda y se desactiva al apagar el toggle. Los canales `browser-panel:code-*`
+  validan payloads estrictos y comprueban `sender`/`senderFrame`; las referencias CDP se liberan tras
+  su uso. Seleccionar desde Código crea una sesión `source: 'code'`, no simula un clic y rotula sus
+  peticiones como fondo. Evidencia reúne HTML/CSS, frontend, backend, JSON, SQL y ejecución sin
+  inventar causalidad; al elegir un nodo no Element se limpia la evidencia anterior (ADR-083).
+- El separador del inspector redimensiona con captura de puntero, `event.buttons`, throttling por
+  `requestAnimationFrame` y cancelación por pérdida de captura, `pointercancel` o blur. Un pointerup
+  fuera del separador no puede dejar el arrastre activo (ADR-083).
+- `menuOpen` es estado transitorio del renderer: no pertenece a `ShellState`, no se persiste ni viaja
+  por IPC. Con un menú abierto, `AppView` y `MapView` ocultan temporalmente sus vistas nativas para
+  que el menú HTML no quede tapado; no se intenta resolver el apilamiento con `z-index` (ADR-083).
 - El tooltip de procedencia de la página vive en `click-inspector.ts` (mundo aislado) y es
   `pointer-events: none` mientras sigue al puntero: nunca debe interceptar el ratón ni el hover del
   elemento de debajo. Ctrl lo fija (`tipFrozen`), y solo entonces acepta puntero, scroll y clics;
   la esquina superior derecha muestra `bloquear` y el pie cambia a la ayuda de bloqueo. Fijo, cada
   `archivo:línea` del código es clicable y emite `reveal` para abrir el editor en ese rango
   (ADR-071). El estado de Ctrl se lee en el mundo de la página y en el del mapa, no en el main.
+- La superposición de procedencia vive en el mundo aislado y pinta contornos/rangos sobre el DOM,
+  sin modificar nodos de texto. Shift y «Siempre» activan la misma evidencia; color y patrón de trazo
+  identifican HTML/CSS, frontend, JSON, backend, SQL, tabla y «sin procedencia». Los offsets salen de
+  nodos de texto reales y la confianza `direct`/`heuristic` se conserva. El texto modificado por
+  JavaScript con inspección activa es frontend heurístico, salvo coincidencia JSON prioritaria.
 - IPC: canales con nombre fijo agrupados por prefijo (`workspace:*`, `file:*`, `browser:*`,
   `browser-panel:*`, `browser-chrome:*`) definidos en `@bdt/protocol`. Todo payload se valida con
   Zod `strictObject` en el main, y cada handler comprueba `sender` y `senderFrame` (main frame).
@@ -64,9 +102,11 @@ reintroduzcas esas dependencias solo porque la spec las mencione.
   `main/src/fs/root-guard.ts`.
 - La escritura es explícita y por una sola ruta: `file:save` → `fs/atomic-write.ts`
   (`saveTextFile`), con root-guard, archivo existente obligatorio —no se crean archivos nuevos—,
-  conflicto por `mtimeMs` (`BDT_E_FILE_CONFLICT`) y temporal + `rename` conservando el modo.
-  `launch-settings` usa el mismo helper. El mapa y el panel acoplado guardan por ese canal con
-  `isInspectorUiSender`; la página inspeccionada no lo alcanza (ADR-076).
+  conflicto por `mtimeMs` (`BDT_E_FILE_CONFLICT`) comprobado también justo antes del `rename`, y
+  temporal + `rename` conservando el modo. No es CAS estricta: persiste una ventana residual entre el
+  último `stat` y el `rename` (ADR-085). `launch-settings` usa el mismo helper. El mapa y el panel
+  acoplado guardan por ese canal con `isInspectorUiSender`; la página inspeccionada no lo alcanza
+  (ADR-076).
 - Red solo en `127.0.0.1`; orígenes de frontend y backend distintos y sin credenciales en la URL.
   El inspector de Node exige loopback y puerto coincidente.
 - Navegación con lista blanca: `bdt-app://app`, el origen de desarrollo exacto y los orígenes
@@ -82,10 +122,16 @@ reintroduzcas esas dependencias solo porque la spec las mencione.
   query, secretos de la auditoría de seguridad ni a exportaciones.
 - Capturas y trazas viven en memoria. Sin telemetría. No añadas escrituras automáticas al
   proyecto inspeccionado ni escaneos que no haya pedido el usuario.
+- El acceso MCP se habilita en «Ventana → Acceso local por MCP» o al arrancar expresamente con
+  `--bdt-mcp`. El servidor stdio conecta con un puente autenticado en `127.0.0.1`. El descriptor
+  privado de la sesión contiene solo puerto y credencial efímera. Las ramas leen el estado del main
+  con paginación y conservan la evidencia del grafo. Las acciones son tipadas y operan sobre las
+  APIs existentes. El MCP no exporta cuerpos capturados ni filas SQL reales (ADR-086).
 - Con la inspección desactivada, la app debe quedar inerte: nada de escaneos automáticos de página
   ni de dominios CDP `Debugger`/`CSS` fuera del toggle, y tampoco conexión al inspector de Node del
-  backend ni drenajes de SQL/JSON cada 400 ms. La captura N2 del backend se liga al interruptor de
-  inspección (`setInspection`), no al cierre del mapa (ADR-068).
+  backend ni drenajes de SQL/JSON cada 400 ms. El análisis de seguridad completo también exige
+  inspección activa. La captura N2 del backend se liga al interruptor de inspección (`setInspection`),
+  no al cierre del mapa (ADR-068).
 
 ## 4. Modelo de datos y evidencia
 
@@ -109,6 +155,9 @@ reintroduzcas esas dependencias solo porque la spec las mencione.
   con sus filas reales. No mezcles categorías ni repitas el contenido de otro modo; si un modo no
   tiene dato, lo dice («sin SQL asociado a este elemento…») en lugar de rellenar con lo demás
   (ADR-070). El modo vive solo en el main y llega a las dos superficies por `InspectionPanelState`.
+  El modo limita únicamente lo que se enseña, no la evidencia del grafo: cualquier hover resuelto
+  acumula procedencia en el ledger del mapa —también en HTML/CSS, el modo por defecto— para que «Ver
+  interacciones» alcance el SQL del elemento sin cambiar de modo (ADR-079).
 - `FlowSnapshot.revision` cambia en cada reconstrucción y gobierna el re-render del mapa. El mapa
   recibe tres flujos por `browser-panel:*`: `mapData` (`FlowMapState`), `jsonData` (`FlowJsonState`)
   y `requestData` (`FlowRequestState`, el detalle completo de cada petición capturada). Los cuerpos
@@ -191,8 +240,17 @@ reintroduzcas esas dependencias solo porque la spec las mencione.
   celda, conservando los ancestros; los movimientos sin coincidencia se eliminan de todas las
   superficies y solo queda el mensaje de vacío. La poda por valor es heurística y no debe
   presentarse como linaje demostrado.
+- Interacciones y Detalle viven solo en los docks React (`MapToolBridge`); no reintroduzcas raíles
+  nativos `map-traces`/`map-detail` ni sus eventos. El canvas ocupa todo el ancho del mapa y los docks
+  aplican su propio layout. Filtros secundarios y Ayuda van en popovers de la barra del mapa, cierran
+  con Escape y no interceptan el arrastre (ADR-082).
+- El dock inferior de la vista Mapa reutiliza `console` como timeline mixta de peticiones e
+  interacciones, ordenada por `wallStartedAt`/`at`, con búsqueda, «Solo peticiones», detalle de
+  petición y enfoque de nodos existentes. `FlowSnapshot.interactions` proyecta las ocurrencias reales
+  del ledger; no se crean nodos ni aristas para peticiones sin nodo. La hora compartida no demuestra
+  causalidad y las asociaciones conservan direct/heurística (ADR-083).
 - Toda representación repetida —nodo, corredor, celda, movimiento JSON, etapa de la cadena,
-  detalle, tooltip, raíl, fila de intercambio, resultado del buscador e interacción— se construye con
+  detalle, tooltip, fila de intercambio, resultado del buscador e interacción— se construye con
   `infoCard` → `InfoCardModel` → `renderInfoCard`/`mountInfoCard`. Cada superficie registra su
   proveedor en `infoProviders` con un id estable expuesto en `data-card-id`. No escribas HTML de
   tarjeta a mano: añade filas, secciones plegadas y pie al modelo. Las tarjetas laterales de la fila
@@ -200,16 +258,17 @@ reintroduzcas esas dependencias solo porque la spec las mencione.
   pisar el proveedor `node:` del SVG, y se purgan en cada reconstrucción.
 - Orden de medición: `renderMiddleware` se ejecuta antes de `fitView` en `renderGraph` para que la
   altura de la rejilla cuente en el ajuste. No lo muevas después sin recalcular la altura.
-- Render incremental por firmas: `snapshot.revision`, `jsonRailSignature`,
-  `middlewareSignatureOf`, `infoCardSignature`. Si añades una vista costosa, dale una firma propia
+- Render incremental por firmas: `snapshot.revision`, `middlewareSignatureOf`, `infoCardSignature`. Si añades una vista costosa, dale una firma propia
   en vez de repintar en cada evento. Los estados de expansión viven en `expandedNodes` (nodos
   desplegados) y `sectionExpanded` (secciones, con claves prefijadas `json:`, `sql:`, `code:`,
   `req:`, `route:`); cada firma filtra por su prefijo para no repintar una superficie cuando se
-  abre una sección de otra. La firma de la fila de
-  intercambio incluye la geometría del hueco, el compacto, la celda elegida y las secciones
+  abre una sección de otra. La firma de la fila de intercambio incluye la geometría del hueco,
+  el compacto, la celda elegida y las secciones
   abiertas; `applyFlowRequestState` la invalida al llegar detalle nuevo de peticiones. La tarjeta
-  que contiene el editor con foco no se reconstruye: se sincroniza en sitio
-  (`syncFocusedCodeEditor`) y conserva el `scrollTop`.
+  que contiene el editor con foco se reconcilila con el snapshot actual y conserva ese editor
+  mediante trasplante; `syncCodeEditors` actualiza su estado sin sustituir el texto enfocado y
+  mantiene el `scrollTop`. Si el LOD oculta la capa, solo esa tarjeta permanece visible para no
+  perder foco, selección ni posición de lectura.
 - Filtros y modos de alcance ocultan y vuelven a disponer el layout; no se limitan a bajar la
   opacidad. Lo mismo con los filtros de tipo/evento y con el de estado HTTP. El enfoque, «Solo
   esos» y el estado también filtran los movimientos JSON: `scopeForView` cruza
@@ -232,17 +291,20 @@ reintroduzcas esas dependencias solo porque la spec las mencione.
   fijo, la esquina superior derecha de la tarjeta muestra un div con el texto exacto `bloquear`,
   acepta puntero y sobrevive al re-render. El estado de Shift se toma también de `event.shiftKey`
   en cada `pointermove` —no dependas del foco de teclado de la ventana— y el hover se sigue desde
-  `#map`, no solo desde el SVG, para cubrir tarjetas de nodo, tarjetas de la fila de intercambio,
-  raíl JSON e interacciones con `data-card-id`. «Ver interacciones» conserva «Solo esos»:
+  `#map`, no solo desde el SVG, para cubrir tarjetas de nodo, tarjetas de la fila de intercambio e
+  interacciones con `data-card-id`. «Ver interacciones» conserva «Ocultar el resto del mapa»:
   `applyScopeView` cruza el alcance del nodo con el subgrafo del evento; no borres el filtro al
   enfocar. No añadas topes artificiales a la evidencia mostrada (ancestros, movimientos,
   peticiones); si un límite es de captura o memoria, muéstralo rotulado.
 - El código de las tres superficies se edita sobre el archivo completo, nunca sobre el bloque
   recortado de `readCodeBlock`: la sección «Código» está plegada siempre —también sin compacta—,
-  carga por `file:read` y guarda por `file:save` con Ctrl+S. Ctrl alterna el bloqueo del tooltip
-  solo en pulsación corta (`ctrlPending`), para que Ctrl+S no lo dispare. Los cambios sin guardar
-  se avisan en la sección y en la caja de estado, y cerrar el mapa con buffers sucios emite
-  `map-close-blocked` con «Guardar y cerrar» / «Descartar y cerrar» / «Cancelar». Un cambio en
+  carga por `file:read` y guarda por `file:save` con Ctrl+S. El código capturado desde una URL
+  HTTP se muestra en solo lectura y no atraviesa `file:read` ni crea un búfer editable. Ctrl alterna
+  el bloqueo del tooltip solo en pulsación corta (`ctrlPending`), para que Ctrl+S no lo dispare. Los
+  cambios sin guardar se avisan en la sección y en la caja de estado. Mapa e inspector notifican
+  sus buffers sucios al main; desconectar, cerrar ventana/app o cerrar el inspector desprendido usa
+  el mismo diálogo «Guardar y continuar» / «Descartar y continuar» / «Cancelar». Cancelar o fallar
+  el guardado no destruye las vistas ni marca los cambios como salvos. Un cambio en
   disco ofrece «Recargar» o «Guardar encima», nunca sobrescritura silenciosa (ADR-076).
 - El mapa agrupa por ruta: no prometas asociar una petición concreta a una consulta SQL ni un
   grafo de llamadas. La SQL y la ejecución N2 se asocian por ruta y ventana de 3 s.
@@ -251,8 +313,9 @@ reintroduzcas esas dependencias solo porque la spec las mencione.
 
 - Diseño plano: sin `border-radius`, sin bordes decorativos, sin sombras, sin gradientes y sin
   emojis. Separa superficies con color plano. El foco se marca con un contorno de 2 px.
-- Paleta IDE: fondo `#0e1116`, panel `#14181f`, elevado `#1b2029`, texto `#d7dde7`, apagado
-  `#8a94a6`, acento `#58a6ff`, peligro `#f85149`. Lienzo del mapa `#0b1017`, raíles `#10161e`.
+- Los tokens visuales viven en `@bdt/protocol` (`VISUAL_CSS`) y tienen variantes clara/oscura con
+  `data-theme`. Superficies `bg/surface/surface-2/surface-3`, texto `ink/ink-2/ink-3` y acentos
+  azul/violeta/verde/cyan/teal/ámbar. No dupliques paletas literales en cada superficie.
 - Colores de estado del mapa: envío azul (`#58a6ff`), recepción verde (`#3fb950`), gateway ámbar
   (`#d29922`), servidor morado (`#bc8cff`), lectura `#7ee2a8`, escritura `#e3b341`, éxito
   `#9fe3b8`, aviso `#ffd7a8`, error `#ffb4a8`.
@@ -260,6 +323,8 @@ reintroduzcas esas dependencias solo porque la spec las mencione.
   Etiquetas en mayúsculas de 8-11 px con `letter-spacing` 0.04-0.1em.
 - Toda la copia visible va en español; identificadores, tipos y APIs en inglés. Comentarios solo
   cuando explican el porqué, en español.
+- El mapa mueve los mismos controles a «Más» según el ancho de su barra. Las operaciones SQL
+  están en «Filtros». El ancho disponible no cambia las preferencias de los paneles (ADR-087).
 - La vista compacta es el modo por defecto para ahorrar recursos. No la cambies a no ser que se
   pida.
 - El mapa es SVG renderizado por Chromium. No asumas GPU moderna ni añadas rutas WebGL/D3D ni
@@ -275,6 +340,9 @@ reintroduzcas esas dependencias solo porque la spec las mencione.
   no (por ejemplo, comportamiento visual en Electron).
 - Un cambio, un propósito. Si el arreglo es sistémico, hazlo holístico y elimina la ruta vieja; no
   dejes dos mecanismos conviviendo.
+- Consolida solo contratos observables equivalentes, con prueba de caracterización; extrae estado y
+  geometría a modelos puros y no fusiones superficies con ciclos de vida distintos (ADR-084). Una
+  optimización algorítmica exige salida equivalente y medición p50/p95, no solo percepción visual.
 - No especialices la herramienta en una aplicación concreta. Detección genérica, adaptadores y
   evidencia real. No añadas nombres de proyectos privados a docs, fixtures ni demos.
 - Repo público (MIT): nada de rutas personales, secretos, capturas con datos reales ni

@@ -1,3 +1,4 @@
+import { Icon } from './Icon';
 import { useCallback, useState } from 'react';
 import type { FileNode } from '@bdt/protocol';
 import { useWorkspace } from '../state/workspace-store';
@@ -35,7 +36,9 @@ function TreeBranch({ nodes, depth, expanded, onToggle }: TreeBranchProps) {
               aria-expanded={node.kind === 'dir' ? isOpen : undefined}
               data-testid={`tree-${node.kind}-${node.path}`}
             >
-              <span className="tree-caret">{node.kind === 'dir' ? (isOpen ? '▾' : '▸') : '·'}</span>
+              {node.kind === 'dir'
+                ? <span className="tree-caret" aria-hidden="true">{isOpen ? '▾' : '▸'}</span>
+                : <Icon name="file" />}
               <span className="tree-name">{node.name}</span>
             </button>
             {node.kind === 'dir' && isOpen && node.children !== undefined ? (
@@ -54,7 +57,7 @@ function TreeBranch({ nodes, depth, expanded, onToggle }: TreeBranchProps) {
 }
 
 export function Explorer() {
-  const { state } = useWorkspace();
+  const { state, openWorkspace } = useWorkspace();
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
 
   const toggle = useCallback((path: string): void => {
@@ -84,11 +87,11 @@ export function Explorer() {
       <div className="explorer-body">
         {snapshot === null ? (
           <div className="panel-empty">
-            <p className="empty-title">Sin proyecto abierto</p>
-            <p className="empty-text">
-              Usa «Abrir carpeta» para cargar la raíz de tu proyecto. La lectura queda limitada a
-              esa carpeta.
-            </p>
+            <p className="empty-text">Abre un proyecto para explorar archivos y detectar los comandos de inicio.</p>
+            <button className="button open-project" type="button" disabled={state.busy}
+              onClick={() => void openWorkspace()}>
+              <Icon name="folder" /> {state.busy ? 'Abriendo…' : 'Abrir proyecto'}
+            </button>
           </div>
         ) : rootChildren.length === 0 ? (
           <div className="panel-empty">
@@ -99,13 +102,13 @@ export function Explorer() {
         )}
       </div>
 
-      <div className="panel-foot">
-        {snapshot !== null
-          ? `${snapshot.stats.files} archivos · ${snapshot.stats.dirs} carpetas${
-              snapshot.stats.truncated ? ' · vista truncada' : ''
-            }`
-          : '—'}
-      </div>
+      {snapshot !== null ? (
+        <div className="panel-foot">
+          {snapshot.stats.files} {snapshot.stats.files === 1 ? 'archivo' : 'archivos'}
+          {' · '}{snapshot.stats.dirs} {snapshot.stats.dirs === 1 ? 'carpeta' : 'carpetas'}
+          {snapshot.stats.truncated ? ' · vista truncada' : ''}
+        </div>
+      ) : null}
     </aside>
   );
 }

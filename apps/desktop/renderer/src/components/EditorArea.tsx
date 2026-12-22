@@ -1,9 +1,23 @@
-import { useEffect, useState } from 'react';
-import { languageForPath } from '../monaco';
+import { Icon } from './Icon';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { useBrowser } from '../state/browser-store';
 import { useWorkspace } from '../state/workspace-store';
 import { AppView } from './AppView';
-import { MonacoPane } from './MonacoPane';
+
+const MonacoPane = lazy(async () => {
+  try {
+    const editor = await import('./MonacoPane');
+    return { default: editor.MonacoPane };
+  } catch {
+    return {
+      default: () => (
+        <div className="editor-message" role="alert">
+          No se pudo cargar el editor. Vuelve a abrir DevTools para reintentarlo.
+        </div>
+      ),
+    };
+  }
+});
 
 type EditorView = 'app' | 'file';
 
@@ -22,10 +36,8 @@ function EmptyEditor() {
     <div className="editor-empty">
       <p className="empty-title">Sin archivo abierto</p>
       <p className="empty-text">
-        Selecciona un archivo del explorador para abrirlo y editarlo, o abre la pestaña Aplicación
-        para inspeccionar una web en ejecución.
+        Selecciona un archivo en el explorador para editarlo.
       </p>
-      <p className="empty-hint">F1 · Captura N0 de red</p>
     </div>
   );
 }
@@ -66,8 +78,8 @@ export function EditorArea() {
   const saveAndClose = async (path: string): Promise<void> => {
     const saved = await saveTab(path);
     if (!saved) return;
-    setPendingClose(null);
-    closeTab(path);
+    setPendingClose((pending) => pending === path ? null : pending);
+    closeTab(path, true);
   };
 
   const reveal =
@@ -80,7 +92,6 @@ export function EditorArea() {
       : null;
 
   const browserState = browser.state.state;
-  const connected = browserState?.connected ?? false;
 
   return (
     <section className="panel editor-area">
@@ -94,13 +105,9 @@ export function EditorArea() {
             onClick={() => setView('app')}
             data-testid="tab-app"
           >
-            Aplicación
+            <Icon name="browser" /> {browserState?.connected ? 'Navegador' : 'Conexión'}
           </button>
-          {connected ? (
-            <span className="tab-live" title="Captura N0 activa">
-              N0
-            </span>
-          ) : null}
+
         </div>
 
         {state.tabs.map((tab) => {
@@ -115,7 +122,7 @@ export function EditorArea() {
                 title={tab.path}
                 onClick={() => openFileTab(tab.path)}
               >
-                {tab.name}
+                <Icon name="file" /> {tab.name}
               </button>
               {tab.status === 'ready' && tab.dirty ? (
                 <span className="tab-dirty" title="Sin guardar" aria-label="Sin guardar" />
@@ -131,7 +138,6 @@ export function EditorArea() {
             </div>
           );
         })}
-        {state.tabs.length === 0 ? <span className="tabs-idle">Archivos</span> : null}
       </div>
 
       {closingTab !== null ? (
@@ -157,7 +163,7 @@ export function EditorArea() {
 
       {view === 'file' && activeTab?.status === 'ready' ? (
         <div className="editor-tools">
-          <span className="editor-tools-path">{activeTab.path}</span>
+          <span className="editor-tools-path" title={activeTab.path}>{activeTab.path}</span>
           {activeTab.externalChange ? (
             <span className="editor-external">Cambió en disco</span>
           ) : null}
@@ -197,34 +203,34 @@ export function EditorArea() {
               <p className="empty-text">{activeTab.message}</p>
             </div>
           ) : (
-            <MonacoPane
-              key={activeTab.path}
-              value={activeTab.buffer}
-              dirty={activeTab.dirty}
-              language={languageForPath(activeTab.path)}
-              reveal={reveal}
-              onChange={(buffer) => editTab(activeTab.path, buffer)}
-              onSave={() => void saveTab(activeTab.path)}
-            />
+            <Suspense fallback={<div className="editor-message" role="status">Cargando editor…</div>}>
+              <MonacoPane
+                key={activeTab.path}
+                value={activeTab.buffer}
+                dirty={activeTab.dirty}
+                path={activeTab.path}
+                reveal={reveal}
+                onChange={(buffer) => editTab(activeTab.path, buffer)}
+                onSave={() => void saveTab(activeTab.path)}
+              />
+            </Suspense>
           )
         ) : null}
       </div>
 
-      <div className="editor-foot">
+      <div className="editor-foot" hidden={view === 'app' && !browserState?.connected}>
         <span>
           {view === 'app'
             ? (browserState?.currentUrl ?? 'Vista de aplicación')
             : (activeTab?.path ?? 'Sin archivo abierto')}
         </span>
-        <span className="editor-foot-right">
-          {view === 'app'
-            ? connected
-              ? `N0 · ${browser.state.requests.length} peticiones observadas`
-              : 'N0 · sin sesión'
-            : activeTab?.status === 'ready'
+        {view === 'file' ? (
+          <span className="editor-foot-right">
+            {activeTab?.status === 'ready'
               ? `${formatBytes(activeTab.size)} · ${activeTab.dirty ? 'sin guardar' : 'guardado'}`
               : 'Sin archivo'}
-        </span>
+          </span>
+        ) : null}
       </div>
     </section>
   );

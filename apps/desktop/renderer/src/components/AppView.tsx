@@ -1,3 +1,4 @@
+import { Icon } from './Icon';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import type {
   BrowserMode,
@@ -7,12 +8,18 @@ import type {
 } from '@bdt/protocol';
 import { bdt } from '../api';
 import { useBrowser } from '../state/browser-store';
+import { useWorkspace } from '../state/workspace-store';
+import { useShell } from '../state/shell-store';
 
 interface AppViewProps {
   active: boolean;
 }
 
 interface TouchedFields {
+  frontendBase: boolean;
+  backendBase: boolean;
+  mode: boolean;
+  inspectorPort: boolean;
   frontendPort: boolean;
   backendPort: boolean;
   frontendCommand: boolean;
@@ -22,6 +29,10 @@ interface TouchedFields {
 }
 
 const UNTOUCHED: TouchedFields = {
+  frontendBase: false,
+  backendBase: false,
+  mode: false,
+  inspectorPort: false,
   frontendPort: false,
   backendPort: false,
   frontendCommand: false,
@@ -61,8 +72,8 @@ function setupLabel(detection: ProjectSetupDetection | null, detecting: boolean)
   if (detecting && detection === null) {
     return 'Buscando package.json en el proyecto…';
   }
-  if (detection === null) {
-    return 'Sin package.json detectados. Escribe los comandos a mano o arranca las apps por tu cuenta.';
+  if (detection === null || (detection.packageCount === 0 && detection.frontend === null && detection.backend === null)) {
+    return 'Si los servicios ya están en marcha, deja los comandos en blanco.';
   }
   const parts: string[] = [];
   const frontend = detection.frontend;
@@ -80,24 +91,18 @@ function setupLabel(detection: ProjectSetupDetection | null, detecting: boolean)
     parts.push(`Backend: ${name} · ${script}${port}`);
   }
   if (parts.length === 0) {
-    return `Se revisaron ${String(detection.packageCount)} package.json sin un frontend o backend reconocible.`;
+    return 'No se detectaron comandos de inicio. Revisa la configuración del proyecto.';
   }
   return parts.join(' — ');
 }
 
 export function AppView({ active }: AppViewProps) {
-  const {
-    state,
-    connect,
-    disconnect,
-    reload,
-    clearRequests,
-    setInspection,
-    focusBrowserWindow,
-    dismissError,
-  } = useBrowser();
+  const { state, connect, focusBrowserWindow, dismissError } = useBrowser();
+  const { menuOpen } = useShell();
   const browser = state.state;
   const connected = browser?.connected ?? false;
+  const embedded = browser?.config?.mode === 'embedded';
+  const workspaceId = useWorkspace().state.snapshot?.workspace.id ?? null;
   const busy = state.busy;
   const [frontendBase, setFrontendBase] = useState('http://localhost');
   const [frontendPort, setFrontendPort] = useState('5173');
@@ -130,7 +135,7 @@ export function AppView({ active }: AppViewProps) {
         y: Math.round(rect.top),
         width: Math.round(rect.width),
         height: Math.round(rect.height),
-        visible: active && connected && mode === 'embedded' && rect.width > 0 && rect.height > 0,
+        visible: active && !menuOpen && connected && embedded && rect.width > 0 && rect.height > 0,
       };
       boundsRef.current = bounds;
       void bdt.setBrowserBounds(bounds).catch(() => undefined);
@@ -147,35 +152,44 @@ export function AppView({ active }: AppViewProps) {
         void bdt.setBrowserBounds({ ...last, visible: false }).catch(() => undefined);
       }
     };
-  }, [active, connected, mode]);
+  }, [active, connected, embedded, menuOpen]);
 
   useEffect(() => {
     let activeDetection = true;
+    touchedRef.current = { ...UNTOUCHED };
+    setDetected(null);
+    setUsingStored(false);
+    setLocalError(null);
+    setDismissedError(null);
 
     const applyStored = (stored: StoredLaunchSetup): void => {
       const touched = touchedRef.current;
-      setFrontendBase(stored.frontendBase);
+      if (!touched.frontendBase) setFrontendBase(stored.frontendBase);
       if (!touched.frontendPort) setFrontendPort(stored.frontendPort);
       if (!touched.frontendCommand) setFrontendCommand(stored.frontendCommand);
       if (!touched.frontendCwd) setFrontendCwd(stored.frontendCwd);
-      setBackendBase(stored.backendBase);
+      if (!touched.backendBase) setBackendBase(stored.backendBase);
       if (!touched.backendPort) setBackendPort(stored.backendPort);
       if (!touched.backendCommand) setBackendCommand(stored.backendCommand);
       if (!touched.backendCwd) setBackendCwd(stored.backendCwd);
-      setInspectorPort(stored.inspectorPort);
-      setMode(stored.mode);
+      if (!touched.inspectorPort) setInspectorPort(stored.inspectorPort);
+      if (!touched.mode) setMode(stored.mode);
     };
 
     const apply = (detection: ProjectSetupDetection | null): void => {
       setDetected(detection);
       const touched = touchedRef.current;
+      if (!touched.frontendBase) setFrontendBase('http://localhost');
+      if (!touched.backendBase) setBackendBase('http://localhost');
+      if (!touched.inspectorPort) setInspectorPort('');
+      if (!touched.mode) setMode('window');
       const frontend = detection?.frontend ?? null;
       if (frontend === null) {
         if (!touched.frontendPort) setFrontendPort('5173');
         if (!touched.frontendCommand) setFrontendCommand('');
         if (!touched.frontendCwd) setFrontendCwd('');
       } else {
-        if (frontend.port !== null && !touched.frontendPort) setFrontendPort(String(frontend.port));
+        if (!touched.frontendPort) setFrontendPort(String(frontend.port ?? 5173));
         if (!touched.frontendCommand) {
           setFrontendCommand(frontend.launchCommand ?? '');
         }
@@ -189,7 +203,7 @@ export function AppView({ active }: AppViewProps) {
         if (!touched.backendCommand) setBackendCommand('');
         if (!touched.backendCwd) setBackendCwd('');
       } else {
-        if (backend.port !== null && !touched.backendPort) setBackendPort(String(backend.port));
+        if (!touched.backendPort) setBackendPort(String(backend.port ?? 8080));
         if (!touched.backendCommand) {
           setBackendCommand(backend.launchCommand ?? '');
         }
@@ -227,17 +241,14 @@ export function AppView({ active }: AppViewProps) {
     };
 
     void load();
-    const unsubscribe = bdt.onWorkspaceChanged(() => {
-      void load();
-    });
     return () => {
       activeDetection = false;
-      unsubscribe();
     };
-  }, []);
+  }, [workspaceId]);
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault();
+    if (busy || detecting) return;
     setLocalError(null);
     setDismissedError(null);
     let frontendUrl: string;
@@ -292,7 +303,6 @@ export function AppView({ active }: AppViewProps) {
     dismissError();
   };
   const config = browser?.config ?? null;
-  const loading = browser?.loading ?? false;
   const detectionEvidence =
     detected === null
       ? ''
@@ -302,80 +312,6 @@ export function AppView({ active }: AppViewProps) {
     <div className="app-view">
       {connected && config !== null ? (
         <>
-          <div className="app-toolbar" data-testid="app-toolbar">
-            <span className={`app-status${browser?.captureActive === true ? ' is-live' : ''}`}>
-              {browser?.captureActive === true ? 'CAPTURANDO' : 'SIN CAPTURA'}
-            </span>
-            <span className="app-mode" data-testid="app-mode">
-              {config.mode === 'window' ? 'VENTANA' : 'INTEGRADO'}
-            </span>
-            {config.frontendLaunch !== null && config.frontendLaunch.pid !== null ? (
-              <span
-                className="app-mode"
-                data-testid="app-launch-frontend"
-                title={`PID ${String(config.frontendLaunch.pid)}`}
-              >
-                FRONTEND LANZADO
-              </span>
-            ) : null}
-            {config.backendLaunch !== null && config.backendLaunch.pid !== null ? (
-              <span
-                className="app-mode"
-                data-testid="app-launch"
-                title={`PID ${String(config.backendLaunch.pid)} · inspector 127.0.0.1:${String(
-                  config.backendLaunch.inspectorPort ?? '',
-                )}`}
-              >
-                BACKEND LANZADO
-              </span>
-            ) : null}
-            <span className="app-title" title={browser?.currentUrl ?? config.frontend.url}>
-              {browser?.title ?? config.frontend.host}
-            </span>
-            {loading ? <span className="app-loading">Cargando</span> : null}
-            <button
-              type="button"
-              className={`button small${browser?.inspectionEnabled === true ? ' is-on' : ''}`}
-              onClick={() => void setInspection(!(browser?.inspectionEnabled ?? false))}
-              data-testid="app-inspect"
-            >
-              {browser?.inspectionEnabled === true ? 'Devtool ON' : 'Devtool OFF'}
-            </button>
-            {config.mode === 'window' ? (
-              <button
-                type="button"
-                className="button small"
-                onClick={() => void focusBrowserWindow()}
-                data-testid="app-focus"
-              >
-                Mostrar ventana
-              </button>
-            ) : null}
-            <button
-              type="button"
-              className="button small"
-              onClick={() => void reload()}
-              data-testid="app-reload"
-            >
-              Recargar
-            </button>
-            <button
-              type="button"
-              className="button small"
-              onClick={() => void clearRequests()}
-              data-testid="app-clear"
-            >
-              Limpiar
-            </button>
-            <button
-              type="button"
-              className="button small"
-              onClick={() => void disconnect()}
-              data-testid="app-disconnect"
-            >
-              Desconectar
-            </button>
-          </div>
           {error !== null ? (
             <div className="app-error" data-testid="app-error">
               <span>{error}</span>
@@ -387,14 +323,9 @@ export function AppView({ active }: AppViewProps) {
           {config.mode === 'window' ? (
             <div className="app-window-panel" data-testid="app-window-panel">
               <div>
-                <p className="empty-title">El navegador está en una ventana separada</p>
+                <p className="empty-title">Navegador en otra ventana</p>
                 <p className="empty-text">
-                  Esa ventana tiene su propia barra de direcciones. Con la inspección activa, el
-                  panel queda fijo a la derecha y la página se ajusta para dejarle sitio: un clic en
-                  cualquier elemento muestra su manejador, las peticiones al servidor —también las
-                  que la página ya cargó de fondo—, la función del backend con su archivo y líneas
-                  numeradas, y la línea que se ejecutó. La app arrancó lo que no estaba en marcha y
-                  detendrá esos procesos al desconectar.
+                  Activa la inspección y selecciona un elemento. En Mapa podrás consultar sus interacciones y peticiones.
                 </p>
               </div>
               <button
@@ -410,13 +341,12 @@ export function AppView({ active }: AppViewProps) {
         </>
       ) : (
         <form className="app-connect" onSubmit={handleSubmit} data-testid="app-connect-form">
-          <p className="empty-title">Conectar una aplicación web</p>
-          <p className="empty-text">
-            La app lee todos los package.json del proyecto para deducir cómo arrancar el frontend y
-            el backend, rellena los comandos y solo inicia lo que no esté ya en marcha. Los procesos
-            se detienen al desconectar. Solo se admiten direcciones locales (localhost, 127.0.0.1 o
-            ::1); la aplicación se abre aislada, sin acceso a Node, archivos ni IPC.
-          </p>
+          <div className="connect-heading">
+            <h1>Conectar aplicación local</h1>
+            <span className="connect-role-note" data-testid="setup-detection" title={detectionEvidence}>
+              {usingStored ? 'Configuración guardada. ' : ''}{setupLabel(detected, detecting)}
+            </span>
+          </div>
 
           <div className="connect-mode" role="radiogroup" aria-label="Modo del navegador">
             <span className="connect-role">Navegador</span>
@@ -426,10 +356,13 @@ export function AppView({ active }: AppViewProps) {
                 name="browser-mode"
                 value="window"
                 checked={mode === 'window'}
-                onChange={() => setMode('window')}
+                onChange={() => {
+                  touchedRef.current.mode = true;
+                  setMode('window');
+                }}
                 data-testid="mode-window"
               />
-              <span>Ventana separada (recomendado)</span>
+              <span>Ventana separada</span>
             </label>
             <label className="mode-option">
               <input
@@ -437,35 +370,28 @@ export function AppView({ active }: AppViewProps) {
                 name="browser-mode"
                 value="embedded"
                 checked={mode === 'embedded'}
-                onChange={() => setMode('embedded')}
+                onChange={() => {
+                  touchedRef.current.mode = true;
+                  setMode('embedded');
+                }}
                 data-testid="mode-embedded"
               />
               <span>Integrado en el IDE</span>
             </label>
           </div>
 
-          <div
-            className="connect-detection"
-            data-testid="setup-detection"
-            title={detectionEvidence}
-          >
-            <span className="connect-role">Detección automática</span>
-            <span className="connect-role-note">
-              {usingStored ? 'Usando el setup guardado de este proyecto. ' : ''}
-              {setupLabel(detected, detecting)}
-            </span>
-          </div>
-
           <div className="connect-grid">
-            <div className="connect-group">
-              <span className="connect-role">Frontend</span>
-              <span className="connect-role-note">Página que se muestra en la vista embebida</span>
+            <div className="connect-group" role="group" aria-label="Frontend">
+              <span className="connect-role"><Icon name="browser" /> Frontend</span>
               <label className="connect-field">
                 <span>URL</span>
                 <input
                   type="text"
                   value={frontendBase}
-                  onChange={(event) => setFrontendBase(event.target.value)}
+                  onChange={(event) => {
+                    touchedRef.current.frontendBase = true;
+                    setFrontendBase(event.target.value);
+                  }}
                   spellCheck={false}
                   autoComplete="off"
                   data-testid="frontend-url"
@@ -487,7 +413,7 @@ export function AppView({ active }: AppViewProps) {
                 />
               </label>
               <label className="connect-field">
-                <span>Comando (automático)</span>
+                <span>Comando de inicio</span>
                 <input
                   type="text"
                   value={frontendCommand}
@@ -502,7 +428,7 @@ export function AppView({ active }: AppViewProps) {
                 />
               </label>
               <label className="connect-field">
-                <span>Directorio (opcional)</span>
+                <span>Directorio</span>
                 <input
                   type="text"
                   value={frontendCwd}
@@ -518,17 +444,17 @@ export function AppView({ active }: AppViewProps) {
               </label>
             </div>
 
-            <div className="connect-group">
-              <span className="connect-role">Backend</span>
-              <span className="connect-role-note">
-                Origen de la API que se clasifica en el timeline
-              </span>
+            <div className="connect-group" role="group" aria-label="Backend">
+              <span className="connect-role"><Icon name="server" /> Backend</span>
               <label className="connect-field">
                 <span>URL</span>
                 <input
                   type="text"
                   value={backendBase}
-                  onChange={(event) => setBackendBase(event.target.value)}
+                  onChange={(event) => {
+                    touchedRef.current.backendBase = true;
+                    setBackendBase(event.target.value);
+                  }}
                   spellCheck={false}
                   autoComplete="off"
                   data-testid="backend-url"
@@ -550,20 +476,7 @@ export function AppView({ active }: AppViewProps) {
                 />
               </label>
               <label className="connect-field">
-                <span>Inspector Node (opcional)</span>
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  value={inspectorPort}
-                  onChange={(event) => setInspectorPort(event.target.value)}
-                  placeholder="automático"
-                  spellCheck={false}
-                  autoComplete="off"
-                  data-testid="inspector-port"
-                />
-              </label>
-              <label className="connect-field">
-                <span>Comando (automático)</span>
+                <span>Comando de inicio</span>
                 <input
                   type="text"
                   value={backendCommand}
@@ -571,14 +484,14 @@ export function AppView({ active }: AppViewProps) {
                     touchedRef.current.backendCommand = true;
                     setBackendCommand(event.target.value);
                   }}
-                  placeholder="node backend/server.js o npm run dev"
+                  placeholder="npm start"
                   spellCheck={false}
                   autoComplete="off"
                   data-testid="backend-command"
                 />
               </label>
               <label className="connect-field">
-                <span>Directorio (opcional)</span>
+                <span>Directorio</span>
                 <input
                   type="text"
                   value={backendCwd}
@@ -604,19 +517,33 @@ export function AppView({ active }: AppViewProps) {
             </div>
           ) : null}
 
+          <label className="inspector-port">
+            <span>Puerto del inspector de Node</span>
+            <input
+              type="text"
+              inputMode="numeric"
+              value={inspectorPort}
+              onChange={(event) => {
+                touchedRef.current.inspectorPort = true;
+                setInspectorPort(event.target.value);
+              }}
+              placeholder="automático"
+              spellCheck={false}
+              autoComplete="off"
+              data-testid="inspector-port"
+            />
+          </label>
           <div className="connect-actions">
             <button
               type="submit"
               className="button primary"
-              disabled={busy}
+              disabled={busy || detecting}
               data-testid="connect-submit"
             >
-              {busy ? 'Conectando…' : 'Conectar'}
+              <Icon name="play" /> {busy ? 'Conectando…' : 'Conectar'}
             </button>
             <span className="connect-hint">
-              Un comando «node archivo» se inicia con «--inspect» y recibe PORT; un «npm run script»
-              arranca sin inspector de Node. La barra solo permite frontend y backend configurados.
-              Cuerpos JSON completos, solo en memoria.
+              Solo se admiten direcciones locales. Al desconectar se detendrán los procesos que inicie DevTools.
             </span>
           </div>
         </form>

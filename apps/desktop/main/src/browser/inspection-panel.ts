@@ -1,5 +1,10 @@
 import { WebContentsView, type WebContents } from 'electron';
-import { BROWSER_PANEL_CHANNELS, type InspectionPanelState } from '@bdt/protocol';
+import {
+  BROWSER_PANEL_CHANNELS,
+  DEFAULT_SHELL_STATE,
+  type InspectionPanelState,
+  type ShellPreferences,
+} from '@bdt/protocol';
 import type { Logger } from '../logger';
 import { hardenSession } from '../security';
 import { INSPECTION_PANEL_HTML } from './ui-html';
@@ -11,6 +16,7 @@ export class InspectionPanel {
   private view: WebContentsView | null = null;
   private ready = false;
   private state: InspectionPanelState | null = null;
+  private preferences: ShellPreferences = structuredClone(DEFAULT_SHELL_STATE.preferences);
 
   constructor(
     private readonly preloadPath: string,
@@ -69,8 +75,14 @@ export class InspectionPanel {
       return false;
     }
     this.ready = true;
+    this.sendPreferences();
     this.send();
     return true;
+  }
+
+  setPreferences(preferences: ShellPreferences): void {
+    this.preferences = { ...preferences };
+    this.sendPreferences();
   }
 
   update(state: InspectionPanelState): void {
@@ -86,6 +98,12 @@ export class InspectionPanel {
     if (view !== null && !view.webContents.isDestroyed()) {
       view.webContents.close({ waitForBeforeUnload: false });
     }
+  }
+
+  private sendPreferences(): void {
+    const view = this.view;
+    if (!this.ready || view === null || view.webContents.isDestroyed()) return;
+    view.webContents.send(BROWSER_PANEL_CHANNELS.preferences, this.preferences);
   }
 
   private send(): void {

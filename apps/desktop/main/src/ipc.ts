@@ -7,11 +7,14 @@ import {
   CODE_LOCATION_REQUEST_SCHEMA,
   ERROR_CODES,
   IPC_CHANNELS,
+  MAP_TOOL_CHANNELS,
   NO_PAYLOAD_SCHEMA,
   READ_FILE_REQUEST_SCHEMA,
   SAVE_FILE_REQUEST_SCHEMA,
   STORED_LAUNCH_SETUP_SCHEMA,
-  toIpcError,
+  ipcFailure,
+  ipcInvalidPayload,
+  ipcUnauthorized,
   type BrowserSnapshot,
   type BrowserState,
   type CodeLocation,
@@ -30,6 +33,8 @@ import type { LaunchSettingsStore } from './launch-settings';
 import type { Logger } from './logger';
 import { detectProjectSetup } from './project/detect-setup';
 import type { WorkspaceService } from './workspace';
+import type { ShellManager } from './shell';
+import type { MapToolBridge } from './map-tool-bridge';
 
 export interface IpcDependencies {
   getMainWindow(): BrowserWindow | null;
@@ -37,6 +42,8 @@ export interface IpcDependencies {
   browser: BrowserController;
   launchSettings: LaunchSettingsStore;
   revealCode(request: CodeLocationRequest): CodeLocation | null;
+  shell: ShellManager | null;
+  mapTools: MapToolBridge;
   logger: Logger;
 }
 
@@ -54,40 +61,25 @@ export function isTrustedSender(
   return event.senderFrame !== null && event.senderFrame === contents.mainFrame;
 }
 
-function unauthorized<T>(): IpcResult<T> {
-  return {
-    ok: false,
-    error: {
-      code: ERROR_CODES.IPC_UNAUTHORIZED,
-      message: 'Petición IPC no autorizada.',
-    },
-  };
-}
-
 // El IDE, el panel acoplado y el mapa son superficies propias de la app: las tres editan el proyecto
 // abierto. La página inspeccionada no tiene preload ni IPC y nunca alcanza estos canales.
 function canAccessProjectFiles(
   event: IpcMainInvokeEvent,
   mainWindow: BrowserWindow | null,
   browser: BrowserController,
+  shell: ShellManager | null,
 ): boolean {
-  return isTrustedSender(event, mainWindow) || isInspectorUiSender(browser, event);
+  return (
+    isTrustedSender(event, mainWindow) ||
+    (shell?.isTrustedSender(event) ?? false) ||
+    isInspectorUiSender(browser, event)
+  );
 }
 
 const NO_WORKSPACE_KEY = 'global';
 
 function setupKey(workspace: WorkspaceService): string {
-  return workspace.getSnapshot()?.workspace.id ?? NO_WORKSPACE_KEY;
-}
-
-function invalidPayload<T>(): IpcResult<T> {
-  return {
-    ok: false,
-    error: {
-      code: ERROR_CODES.IPC_INVALID_PAYLOAD,
-      message: 'Petición IPC inválida.',
-    },
-  };
+  return workspace.getWorkspaceId() ?? NO_WORKSPACE_KEY;
 }
 
 function reportFailure<T>(error: unknown, logger: Logger, channel: string): IpcResult<T> {
@@ -97,21 +89,36 @@ function reportFailure<T>(error: unknown, logger: Logger, channel: string): IpcR
     message: error instanceof Error ? error.message : String(error),
     stack: error instanceof Error ? error.stack : undefined,
   });
-  return { ok: false, error: toIpcError(error) };
+  return ipcFailure<T>(error);
 }
 
 export function registerIpcHandlers(dependencies: IpcDependencies): void {
-  const { getMainWindow, workspace, browser, launchSettings, revealCode, logger } = dependencies;
+  const { getMainWindow, workspace, browser, launchSettings, revealCode, shell, mapTools, logger } =
+    dependencies;
+
+  ipcMain.handle(MAP_TOOL_CHANNELS.ready, (event, payload): IpcResult<void> => {
+    if (
+      !mapTools.isTrusted(event) ||
+      event.senderFrame !== event.sender.mainFrame ||
+      !NO_PAYLOAD_SCHEMA.safeParse(payload).success
+    ) return ipcUnauthorized();
+    return mapTools.register(event.sender);
+  });
+
+  ipcMain.handle(MAP_TOOL_CHANNELS.command, async (event, payload): Promise<IpcResult<void>> => {
+    if (!mapTools.isTrusted(event) || event.senderFrame !== event.sender.mainFrame) return ipcUnauthorized();
+    return mapTools.command(event.sender, payload);
+  });
 
   ipcMain.handle(
     IPC_CHANNELS.openWorkspace,
     async (event, payload): Promise<IpcResult<WorkspaceSnapshot | null>> => {
       const window = getMainWindow();
       if (!isTrustedSender(event, window) || window === null) {
-        return unauthorized();
+        return ipcUnauthorized();
       }
       if (!NO_PAYLOAD_SCHEMA.safeParse(payload).success) {
-        return invalidPayload();
+        return ipcInvalidPayload();
       }
 
       try {
@@ -135,11 +142,11 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
 
   ipcMain.handle(IPC_CHANNELS.getState, (event, payload): IpcResult<WorkspaceSnapshot | null> => {
     const window = getMainWindow();
-    if (!isTrustedSender(event, window)) {
-      return unauthorized();
+    if (!isTrustedSender(event, window) && !(shell?.isTrustedSender(event) ?? false)) {
+      return ipcUnauthorized();
     }
     if (!NO_PAYLOAD_SCHEMA.safeParse(payload).success) {
-      return invalidPayload();
+      return ipcInvalidPayload();
     }
 
     try {
@@ -150,12 +157,12 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
   });
 
   ipcMain.handle(IPC_CHANNELS.readFile, (event, payload): IpcResult<FileContent> => {
-    if (!canAccessProjectFiles(event, getMainWindow(), browser)) {
-      return unauthorized();
+    if (!canAccessProjectFiles(event, getMainWindow(), browser, shell)) {
+      return ipcUnauthorized();
     }
     const parsed = READ_FILE_REQUEST_SCHEMA.safeParse(payload);
     if (!parsed.success) {
-      return invalidPayload();
+      return ipcInvalidPayload();
     }
 
     try {
@@ -168,12 +175,12 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
   ipcMain.handle(
     IPC_CHANNELS.saveFile,
     async (event, payload): Promise<IpcResult<FileSaveResult>> => {
-      if (!canAccessProjectFiles(event, getMainWindow(), browser)) {
-        return unauthorized();
+      if (!canAccessProjectFiles(event, getMainWindow(), browser, shell)) {
+        return ipcUnauthorized();
       }
       const parsed = SAVE_FILE_REQUEST_SCHEMA.safeParse(payload);
       if (!parsed.success) {
-        return invalidPayload();
+        return ipcInvalidPayload();
       }
 
       try {
@@ -186,11 +193,11 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
 
   ipcMain.handle(IPC_CHANNELS.revealCode, (event, payload): IpcResult<CodeLocation | null> => {
     if (!isTrustedSender(event, getMainWindow())) {
-      return unauthorized();
+      return ipcUnauthorized();
     }
     const parsed = CODE_LOCATION_REQUEST_SCHEMA.safeParse(payload);
     if (!parsed.success) {
-      return invalidPayload();
+      return ipcInvalidPayload();
     }
     try {
       return { ok: true, value: revealCode(parsed.data) };
@@ -203,10 +210,10 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
     IPC_CHANNELS.detectProjectSetup,
     async (event, payload): Promise<IpcResult<ProjectSetupDetection | null>> => {
       if (!isTrustedSender(event, getMainWindow())) {
-        return unauthorized();
+        return ipcUnauthorized();
       }
       if (!NO_PAYLOAD_SCHEMA.safeParse(payload).success) {
-        return invalidPayload();
+        return ipcInvalidPayload();
       }
       try {
         const root = workspace.getRootPath();
@@ -224,21 +231,14 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
     IPC_CHANNELS.loadStoredSetup,
     async (event, payload): Promise<IpcResult<StoredLaunchSetup | null>> => {
       if (!isTrustedSender(event, getMainWindow())) {
-        return unauthorized();
+        return ipcUnauthorized();
       }
       if (!NO_PAYLOAD_SCHEMA.safeParse(payload).success) {
-        return invalidPayload();
+        return ipcInvalidPayload();
       }
       try {
         const key = setupKey(workspace);
-        const stored = await launchSettings.get(key);
-        // Sin setup propio del proyecto se reutiliza el último comando usado:
-        // el proyecto puede abrirse después de conectar y no debe pisar lo escrito.
-        const fallback =
-          stored !== null || key === NO_WORKSPACE_KEY
-            ? null
-            : await launchSettings.get(NO_WORKSPACE_KEY);
-        return { ok: true, value: stored ?? fallback };
+        return { ok: true, value: await launchSettings.get(key) };
       } catch (error) {
         return reportFailure(error, logger, IPC_CHANNELS.loadStoredSetup);
       }
@@ -247,19 +247,15 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
 
   ipcMain.handle(IPC_CHANNELS.saveStoredSetup, async (event, payload): Promise<IpcResult<void>> => {
     if (!isTrustedSender(event, getMainWindow())) {
-      return unauthorized();
+      return ipcUnauthorized();
     }
     const parsed = STORED_LAUNCH_SETUP_SCHEMA.safeParse(payload);
     if (!parsed.success) {
-      return invalidPayload();
+      return ipcInvalidPayload();
     }
     try {
       const key = setupKey(workspace);
       await launchSettings.set(key, parsed.data);
-      // La copia global mantiene el último comando aunque el proyecto se abra después.
-      if (key !== NO_WORKSPACE_KEY) {
-        await launchSettings.set(NO_WORKSPACE_KEY, parsed.data);
-      }
       return { ok: true, value: undefined };
     } catch (error) {
       return reportFailure(error, logger, IPC_CHANNELS.saveStoredSetup);
@@ -270,11 +266,11 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
     IPC_CHANNELS.browserConfigure,
     async (event, payload): Promise<IpcResult<BrowserSnapshot>> => {
       if (!isTrustedSender(event, getMainWindow())) {
-        return unauthorized();
+        return ipcUnauthorized();
       }
       const parsed = BROWSER_TARGETS_REQUEST_SCHEMA.safeParse(payload);
       if (!parsed.success) {
-        return invalidPayload();
+        return ipcInvalidPayload();
       }
       try {
         return { ok: true, value: await browser.configure(parsed.data) };
@@ -286,10 +282,10 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
 
   ipcMain.handle(IPC_CHANNELS.browserDisconnect, (event, payload): IpcResult<BrowserState> => {
     if (!isTrustedSender(event, getMainWindow())) {
-      return unauthorized();
+      return ipcUnauthorized();
     }
     if (!NO_PAYLOAD_SCHEMA.safeParse(payload).success) {
-      return invalidPayload();
+      return ipcInvalidPayload();
     }
     try {
       return { ok: true, value: browser.disconnect() };
@@ -300,10 +296,10 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
 
   ipcMain.handle(IPC_CHANNELS.browserReload, (event, payload): IpcResult<void> => {
     if (!isTrustedSender(event, getMainWindow())) {
-      return unauthorized();
+      return ipcUnauthorized();
     }
     if (!NO_PAYLOAD_SCHEMA.safeParse(payload).success) {
-      return invalidPayload();
+      return ipcInvalidPayload();
     }
     try {
       browser.reload();
@@ -315,11 +311,11 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
 
   ipcMain.handle(IPC_CHANNELS.browserBounds, (event, payload): IpcResult<void> => {
     if (!isTrustedSender(event, getMainWindow())) {
-      return unauthorized();
+      return ipcUnauthorized();
     }
     const parsed = BROWSER_BOUNDS_SCHEMA.safeParse(payload);
     if (!parsed.success) {
-      return invalidPayload();
+      return ipcInvalidPayload();
     }
     try {
       browser.setBounds(parsed.data);
@@ -329,13 +325,29 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
     }
   });
 
+  ipcMain.handle(IPC_CHANNELS.mapBounds, (event, payload): IpcResult<void> => {
+    if (!isTrustedSender(event, getMainWindow())) {
+      return ipcUnauthorized();
+    }
+    const parsed = BROWSER_BOUNDS_SCHEMA.safeParse(payload);
+    if (!parsed.success) {
+      return ipcInvalidPayload();
+    }
+    try {
+      browser.setMapBounds(parsed.data);
+      return { ok: true, value: undefined };
+    } catch (error) {
+      return reportFailure(error, logger, IPC_CHANNELS.mapBounds);
+    }
+  });
+
   ipcMain.handle(IPC_CHANNELS.browserSetInspection, (event, payload): IpcResult<BrowserState> => {
     if (!isTrustedSender(event, getMainWindow())) {
-      return unauthorized();
+      return ipcUnauthorized();
     }
     const parsed = BROWSER_SET_INSPECTION_SCHEMA.safeParse(payload);
     if (!parsed.success) {
-      return invalidPayload();
+      return ipcInvalidPayload();
     }
     try {
       return { ok: true, value: browser.setInspection(parsed.data.enabled) };
@@ -346,10 +358,10 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
 
   ipcMain.handle(IPC_CHANNELS.browserFocus, (event, payload): IpcResult<void> => {
     if (!isTrustedSender(event, getMainWindow())) {
-      return unauthorized();
+      return ipcUnauthorized();
     }
     if (!NO_PAYLOAD_SCHEMA.safeParse(payload).success) {
-      return invalidPayload();
+      return ipcInvalidPayload();
     }
     try {
       browser.focusBrowserWindow();
@@ -360,11 +372,11 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
   });
 
   ipcMain.handle(IPC_CHANNELS.browserSnapshot, (event, payload): IpcResult<BrowserSnapshot> => {
-    if (!isTrustedSender(event, getMainWindow())) {
-      return unauthorized();
+    if (!isTrustedSender(event, getMainWindow()) && !(shell?.isTrustedSender(event) ?? false)) {
+      return ipcUnauthorized();
     }
     if (!NO_PAYLOAD_SCHEMA.safeParse(payload).success) {
-      return invalidPayload();
+      return ipcInvalidPayload();
     }
     try {
       return { ok: true, value: browser.getSnapshot() };
@@ -377,10 +389,10 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
     IPC_CHANNELS.browserSecurityScan,
     async (event, payload): Promise<IpcResult<SecurityScanReport>> => {
       if (!isTrustedSender(event, getMainWindow())) {
-        return unauthorized();
+        return ipcUnauthorized();
       }
       if (!NO_PAYLOAD_SCHEMA.safeParse(payload).success) {
-        return invalidPayload();
+        return ipcInvalidPayload();
       }
       try {
         return { ok: true, value: await browser.scanSecurity() };
@@ -392,10 +404,10 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
 
   ipcMain.handle(IPC_CHANNELS.browserClearRequests, (event, payload): IpcResult<BrowserState> => {
     if (!isTrustedSender(event, getMainWindow())) {
-      return unauthorized();
+      return ipcUnauthorized();
     }
     if (!NO_PAYLOAD_SCHEMA.safeParse(payload).success) {
-      return invalidPayload();
+      return ipcInvalidPayload();
     }
     try {
       return { ok: true, value: browser.clearRequests() };

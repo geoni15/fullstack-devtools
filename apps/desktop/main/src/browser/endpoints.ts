@@ -37,6 +37,7 @@ function parseEndpoint(rawValue: string, label: string): BrowserEndpoint {
     );
   }
   const port = url.port === '' ? (url.protocol === 'https:' ? 443 : 80) : Number(url.port);
+  if (port === 0) throw invalid(`El puerto del ${label} debe estar entre 1 y 65535.`);
   return {
     url: url.toString(),
     origin: url.origin,
@@ -86,6 +87,9 @@ export function parseBrowserTargets(request: BrowserTargetsRequest): BrowserConf
     throw invalid('El modo del navegador debe ser «window» o «embedded».');
   }
   const nodeInspectorPort = parseInspectorPort(request.nodeInspectorPort);
+  if (nodeInspectorPort === backend.port || nodeInspectorPort === frontend.port) {
+    throw invalid('El inspector de Node necesita un puerto distinto de los servicios HTTP.');
+  }
   const frontendLaunch = parseLaunch(request.frontendLaunch, 'frontend');
   const backendLaunch = parseLaunch(request.backendLaunch, 'backend');
   if (backendLaunch !== null) {

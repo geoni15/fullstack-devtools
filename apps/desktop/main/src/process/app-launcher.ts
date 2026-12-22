@@ -1,5 +1,6 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import net from 'node:net';
+import { maskUrl } from '@bdt/network-capture';
 import type { Logger } from '../logger';
 import { buildNodeArgs, type LaunchProgram } from './launch-command';
 
@@ -67,7 +68,10 @@ function sanitizeOutput(text: string): string {
     result += text[index];
     index += 1;
   }
-  return result;
+  return result
+    .replace(/(https?:\/\/)[^/\s@]+@/giu, '$1[enmascarado]@')
+    .replace(/https?:\/\/[^\s"'<>]+/giu, (value) => maskUrl(value))
+    .replace(/(\b(?:authorization|cookie|set-cookie|x-api-key|[\w-]*(?:password|secret|token|jwt|session)[\w-]*)["']?\s*[:=]\s*).*/giu, '$1[enmascarado]');
 }
 
 export function findFreeLoopbackPort(): Promise<number> {
@@ -91,14 +95,24 @@ export function findFreeLoopbackPort(): Promise<number> {
 
 export async function isUrlReachable(rawUrl: string): Promise<boolean> {
   try {
-    await fetch(rawUrl, {
+    const response = await fetch(rawUrl, {
       method: 'GET',
       headers: { Accept: '*/*' },
       redirect: 'manual',
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
+    await response.body?.cancel().catch(() => undefined);
     return true;
-  } catch {
+  } catch (error) {
+    const cause = error instanceof Error ? error.cause : null;
+    const code = isRecord(cause) && typeof cause.code === 'string' ? cause.code : '';
+    const origin = new URL(rawUrl).origin;
+    if (/CERT|SELF_SIGNED|UNABLE_TO_VERIFY|UNABLE_TO_GET_ISSUER/u.test(code)) {
+      throw new Error(`No se pudo validar el certificado HTTPS de ${origin}. Revisa el certificado local (${code}).`, { cause: error });
+    }
+    if (code.startsWith('HPE_') || code.startsWith('ERR_SSL_')) {
+      throw new Error(`El servicio en ${origin} no responde con el protocolo esperado. Comprueba el puerto y si usa HTTP o HTTPS.`, { cause: error });
+    }
     return false;
   }
 }
@@ -109,6 +123,7 @@ export class AppLauncher {
   private ready = false;
   private stopping = false;
   private output = '';
+  private lastError = '';
   private exitHandler: ((code: number | null) => void) | null = null;
   private outputHandler: ((stream: 'stdout' | 'stderr', line: string) => void) | null = null;
   private readonly lineBuffers: Record<'stdout' | 'stderr', string> = { stdout: '', stderr: '' };
@@ -125,6 +140,7 @@ export class AppLauncher {
     this.stopping = false;
     this.ready = false;
     this.output = '';
+    this.lastError = '';
     this.exitHandler = options.onUnexpectedExit;
     this.outputHandler = options.onOutput ?? null;
     this.lineBuffers.stdout = '';
@@ -178,16 +194,17 @@ export class AppLauncher {
 
     let spawnError: Error | null = null;
     child.on('error', (error) => {
+      if (this.generation !== generation) return;
       spawnError = error;
       this.append(`Error al ejecutar el ${options.label}: ${error.message}`);
     });
-    child.stdout?.on('data', (chunk: Buffer) => {
-      const text = chunk.toString('utf8');
+    child.stdout?.setEncoding('utf8').on('data', (text: string) => {
+      if (this.generation !== generation) return;
       this.append(text);
       this.emitLines('stdout', text);
     });
-    child.stderr?.on('data', (chunk: Buffer) => {
-      const text = chunk.toString('utf8');
+    child.stderr?.setEncoding('utf8').on('data', (text: string) => {
+      if (this.generation !== generation) return;
       this.append(text);
       this.emitLines('stderr', text);
     });
@@ -205,8 +222,10 @@ export class AppLauncher {
     });
 
     const inspectorPort = options.inspectorPort;
+    const expected = options.readyUrl === null ? null : new URL(options.readyUrl);
     const startedAt = Date.now();
-    const deadline = Date.now() + (inspectorPort === null ? HTTP_TIMEOUT_MS : INSPECTOR_TIMEOUT_MS);
+    const deadline = startedAt + HTTP_TIMEOUT_MS;
+    let inspectorReady = inspectorPort === null;
     while (Date.now() < deadline) {
       if (this.generation !== generation) {
         throw new Error(`El arranque del ${options.label} se canceló.`);
@@ -221,13 +240,27 @@ export class AppLauncher {
         const detail = child.exitCode !== null ? ` (código ${String(child.exitCode)})` : '';
         throw this.failure(`El ${options.label} terminó antes de estar listo${detail}.`);
       }
-      const ready =
-        inspectorPort !== null
-          ? await this.inspectorReady(inspectorPort)
-          : options.readyUrl === null
+      if (!inspectorReady && inspectorPort !== null) {
+        inspectorReady = await this.inspectorReady(inspectorPort);
+        if (this.generation !== generation) throw new Error(`El arranque del ${options.label} se canceló.`);
+        if (!inspectorReady && Date.now() - startedAt >= INSPECTOR_TIMEOUT_MS) {
+          throw this.failure(`El ${options.label} no abrió el inspector de Node a tiempo.`);
+        }
+      }
+      // El inspector puede responder antes de que el servidor termine de inicializarse.
+      let ready = false;
+      try {
+        if (inspectorReady) {
+          ready = options.readyUrl === null
             ? Date.now() - startedAt >= 1000
             : await isUrlReachable(options.readyUrl);
-      if (ready) {
+        }
+      } catch (error) {
+        if (this.generation !== generation) throw error;
+        throw this.failure(error instanceof Error ? error.message : 'Falló la conexión local.');
+      }
+      if (this.generation !== generation) throw new Error(`El arranque del ${options.label} se canceló.`);
+      if (ready && child.exitCode === null && child.signalCode === null) {
         if (child.pid === undefined) {
           throw this.failure(`El ${options.label} no expuso un PID utilizable.`);
         }
@@ -235,17 +268,30 @@ export class AppLauncher {
         this.log.info(`${options.label} lanzado por la app`, {
           pid: child.pid,
           inspectorPort,
-          readyUrl: options.readyUrl,
+          readyUrl: options.readyUrl === null ? null : maskUrl(options.readyUrl),
         });
         return { pid: child.pid, inspectorPort };
       }
+      if (expected !== null && !ready) {
+        const announced = /\bLocal:\s+(https?):\/\/(?:localhost|127\.0\.0\.1|\[::1\]):(\d+)\b/i.exec(
+          sanitizeOutput(this.output),
+        );
+        if (announced && Number(announced[2]) === options.port &&
+            announced[1] + ':' !== expected.protocol) {
+          throw this.failure(
+            `El ${options.label} anuncia ${announced[1]}:// en el puerto ${announced[2]}. Corrige el protocolo de la URL.`,
+          );
+        }
+      }
       await delay(POLL_INTERVAL_MS);
     }
-    throw this.failure(
-      inspectorPort === null
-        ? `El ${options.label} no respondió en ${options.readyUrl ?? 'su puerto'} a tiempo.`
-        : `El ${options.label} no abrió el inspector de Node a tiempo.`,
-    );
+    if (this.generation !== generation) throw new Error(`El arranque del ${options.label} se canceló.`);
+    const target = options.readyUrl === null ? 'su puerto' : maskUrl(options.readyUrl);
+    throw this.failure(`El ${options.label} no respondió en ${target} a tiempo. Comprueba el puerto y si usa HTTP o HTTPS.`);
+  }
+
+  exitDetail(): string {
+    return this.lastError;
   }
 
   stop(): void {
@@ -261,8 +307,11 @@ export class AppLauncher {
     }
     if (process.platform === 'win32') {
       try {
-        spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true });
-        return;
+        const result = spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+          windowsHide: true,
+          timeout: FORCE_KILL_MS,
+        });
+        if (result.status === 0) return;
       } catch {
         this.log.warn('No se pudo detener el proceso lanzado con taskkill');
       }
@@ -287,7 +336,7 @@ export class AppLauncher {
 
   private failure(message: string): Error {
     this.stop();
-    const tail = sanitizeOutput(this.output).trim().slice(-MAX_DETAIL_CHARS);
+    const tail = this.lastError || sanitizeOutput(this.output).trim().slice(-MAX_DETAIL_CHARS);
     return new Error(tail === '' ? message : `${message} Salida del proceso: ${tail}`);
   }
 
@@ -299,12 +348,19 @@ export class AppLauncher {
     const handler = this.outputHandler;
     if (handler === null) return;
     const parts = (this.lineBuffers[stream] + text).split(/\r?\n/);
-    this.lineBuffers[stream] = parts.pop() ?? '';
+    this.lineBuffers[stream] = (parts.pop() ?? '').slice(-MAX_OUTPUT_CHARS);
     for (const part of parts) {
       const line = sanitizeOutput(part).trimEnd();
       if (line.trim() !== '') {
+        this.rememberError(stream, line);
         handler(stream, line);
       }
+    }
+  }
+
+  private rememberError(stream: 'stdout' | 'stderr', line: string): void {
+    if (stream === 'stderr' && /error|failed|failure|no se pudo|EADDRINUSE|ECONNREFUSED|denied|rechaz/i.test(line)) {
+      this.lastError = line.trim().slice(0, MAX_DETAIL_CHARS);
     }
   }
 
@@ -314,6 +370,7 @@ export class AppLauncher {
       const line = sanitizeOutput(this.lineBuffers[stream]).trim();
       this.lineBuffers[stream] = '';
       if (handler !== null && line !== '') {
+        this.rememberError(stream, line);
         handler(stream, line);
       }
     }
@@ -324,9 +381,11 @@ export class AppLauncher {
     try {
       const response = await fetch(`http://127.0.0.1:${String(port)}/json/list`, {
         headers: { Accept: 'application/json' },
+        redirect: 'error',
         signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       });
       if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined);
         return false;
       }
       return hasInspectorTarget(await response.json());

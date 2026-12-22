@@ -1,6 +1,7 @@
-import { ipcRenderer } from 'electron';
+import { ipcRenderer, type IpcRendererEvent } from 'electron';
 import {
   BROWSER_PANEL_CHANNELS,
+  SHELL_CHANNELS,
   ELEMENT_STYLE_GROUPS,
   ERROR_CODES,
   INSPECTION_MODES,
@@ -8,15 +9,24 @@ import {
   elementSelectorLabel,
   elementSizeLabel,
   elementStyleGroups,
+  formatClock,
   handlerLabel,
   handlerProfileTags,
   normalizeSearchText,
   requestStatusView,
+  sortSequenceSteps,
+  stripQuery,
+  type SequenceStep,
   type CapturedBody,
   type FileContent,
   type FileSaveResult,
   type InspectionCard,
   type InspectionCodeBlock,
+  type InspectionCodeCommand,
+  type InspectionCodeDetail,
+  type InspectionCodeTreeNode,
+  type InspectionCodePseudoState,
+  type InspectionCodeTreeResult,
   type InspectionElementInfo,
   type InspectionExecution,
   type InspectionMode,
@@ -26,26 +36,62 @@ import {
   type InspectionSqlQuery,
   type InspectionSqlResult,
   type IpcResult,
+  type ShellPreferences,
+  type ShellState,
 } from '@bdt/protocol';
+import { codeLink } from './code-link';
+import {
+  codeNeedsLoad,
+  createCodeBuffer,
+  dirtyCodePaths,
+  discardCodeBuffer,
+  editCodeBuffer,
+  failCodeBufferLoad,
+  failCodeBufferSave,
+  loadCodeBufferValue,
+  saveCodeBufferValue,
+  type CodeBuffer,
+} from './code-buffer';
+import { createCodeEditor, syncCodeEditorView, type CodeEditorView } from './code-editor';
 import {
   createHighlightState,
   highlightLine,
   type HighlightLanguage,
   type HighlightToken,
 } from './highlight';
+import { createShellPreferencesController } from './shell-preferences';
 
 const MAX_BODY_LINES = 240;
 
 let currentCard: InspectionCard | null = null;
 let currentRuntime: InspectionRuntime = { status: 'off', port: null, message: null };
 let currentMode: InspectionMode = 'html';
+let codeMode = false;
+let codeRootId: number | null = null;
+let codeSelectedId: number | null = null;
+let codeCurrentDetail: InspectionCodeDetail | null = null;
+let codeCurrentNode: InspectionCodeTreeNode | null = null;
+let codeLoadSequence = 0;
+let codeEvidenceCardId: string | null = null;
+const codeNodes = new Map<number, InspectionCodeTreeNode>();
+const codeExpanded = new Set<number>();
+const shellPreferences = createShellPreferencesController({
+  onShellState: (state) => {
+    const detached = state.tools.inspector.detached;
+    document.body.classList.toggle('is-detached', detached);
+    element('panel-attach').hidden = !detached;
+    element('panel-detach').hidden = detached;
+    const resize = element<HTMLButtonElement>('panel-resize');
+    resize.tabIndex = detached ? -1 : 0;
+  },
+});
 
 const MODE_HINT: Record<InspectionMode, string> = {
-  html: 'Pasa el mouse: etiqueta, tamaño y estilos calculados.',
-  frontend: 'Pasa el mouse: handler, componentes y código.',
-  backend: 'Pasa el mouse: petición y ruta del backend.',
-  request: 'Pasa el mouse: ruta JSON, objeto, petición y funciones.',
-  database: 'Pasa el mouse: SQL estático y observado asociado a la ruta.',
+  html: 'Señala un elemento para ver su tamaño y sus estilos calculados.',
+  frontend: 'Señala un elemento para ver su manejador y el código disponible.',
+  backend: 'Señala un elemento para consultar la petición y su ruta.',
+  request: 'Señala un elemento para consultar los datos JSON asociados.',
+  database: 'Señala un elemento para consultar el SQL estático y observado de su ruta.',
 };
 
 // Cada modo enseña solo su categoría; el resto de secciones se oculta, no se atenúa.
@@ -90,54 +136,6 @@ const PHASE_LABEL: Record<InspectionRequest['phase'], string> = {
   'after-click': 'CLIC',
 };
 
-function clock(at: number): string {
-  const date = new Date(at);
-  const pad = (value: number): string => String(value).padStart(2, '0');
-  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
-}
-
-function revealLocation(
-  file: string | null | undefined,
-  line: number | null | undefined,
-  endLine: number | null | undefined,
-): void {
-  if (file === null || file === undefined || line === null || line === undefined || line <= 0) {
-    return;
-  }
-  ipcRenderer.send(BROWSER_PANEL_CHANNELS.revealLocation, {
-    path: file,
-    line,
-    endLine: endLine ?? null,
-  });
-}
-
-function codeLink(
-  label: string,
-  file: string | null | undefined,
-  line: number | null | undefined,
-  endLine: number | null | undefined,
-): HTMLElement {
-  const plain = document.createElement('span');
-  plain.textContent = label;
-  if (file === null || file === undefined || line === null || line === undefined || line <= 0) {
-    return plain;
-  }
-  const button = document.createElement('button');
-  button.type = 'button';
-  button.className = 'code-link';
-  button.textContent = label;
-  button.title = 'Abrir en el editor y marcar la función';
-  button.addEventListener('click', (event) => {
-    event.preventDefault();
-    event.stopPropagation();
-    revealLocation(file, line, endLine);
-  });
-  button.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter' || event.key === ' ') event.stopPropagation();
-  });
-  return button;
-}
-
 function stepEndLine(
   card: InspectionCard,
   file: string,
@@ -158,16 +156,11 @@ function stepEndLine(
   return null;
 }
 
-function requestPath(request: InspectionRequest): string {
-  const index = request.path.indexOf('?');
-  return index === -1 ? request.path : request.path.slice(0, index);
-}
-
 function backendObserved(card: InspectionCard, request: InspectionRequest): boolean | null {
   if (request.backend === null) return null;
   if (card.execution === null) return false;
   const method = request.method.toUpperCase();
-  const path = requestPath(request);
+  const path = stripQuery(request.path);
   return card.execution.breakpoints.some(
     (breakpoint) =>
       breakpoint.method.toUpperCase() === method &&
@@ -225,7 +218,7 @@ function requestNode(
   pathNode.textContent = request.path;
   const time = document.createElement('span');
   time.className = 'time';
-  time.textContent = clock(request.wallStartedAt);
+  time.textContent = formatClock(request.wallStartedAt, 'seconds');
   const phase = document.createElement('span');
   phase.className = `phase ${request.phase}`;
   phase.textContent = PHASE_LABEL[request.phase];
@@ -270,19 +263,19 @@ function renderRuntime(runtime: InspectionRuntime): void {
   status.classList.remove('is-on', 'is-connecting', 'is-warn');
   switch (runtime.status) {
     case 'connected':
-      status.textContent = 'INSPECTOR ON';
+      status.textContent = 'Node conectado';
       status.classList.add('is-on');
       break;
     case 'connecting':
-      status.textContent = 'CONECTANDO';
+      status.textContent = 'Conectando con Node…';
       status.classList.add('is-connecting');
       break;
     case 'unavailable':
-      status.textContent = 'SIN INSPECTOR';
+      status.textContent = 'Inspector de Node no disponible';
       status.classList.add('is-warn');
       break;
     default:
-      status.textContent = 'INSPECTOR OFF';
+      status.textContent = 'Node desconectado';
       break;
   }
 
@@ -298,12 +291,12 @@ function isMode(value: string | undefined): value is InspectionMode {
 }
 
 function renderModes(mode: InspectionMode): void {
-  document.querySelectorAll<HTMLButtonElement>('.mode').forEach((button) => {
+  document.querySelectorAll<HTMLButtonElement>('.mode[data-mode]').forEach((button) => {
     const active = button.dataset.mode === mode;
     button.classList.toggle('is-on', active);
     button.setAttribute('aria-selected', active ? 'true' : 'false');
   });
-  element('idle-hint').textContent = `${MODE_HINT[mode]} Haz clic para la tarjeta completa.`;
+  element('idle-hint').textContent = `${MODE_HINT[mode]} Haz clic para ver el detalle.`;
 }
 
 function tokenFragment(tokens: readonly HighlightToken[]): DocumentFragment {
@@ -339,50 +332,119 @@ function renderHighlightedText(
   return lines.length > count;
 }
 
-interface PanelCodeBuffer {
-  path: string;
-  text: string;
-  baseText: string;
-  baseMtimeMs: number;
-  dirty: boolean;
-  loading: boolean;
-  error: string | null;
-  conflict: boolean;
-}
-
-interface PanelCodeEditor {
-  wrap: HTMLElement;
-  editor: HTMLTextAreaElement;
-  save: HTMLButtonElement;
-  reload: HTMLButtonElement;
-  overwrite: HTMLButtonElement;
-  dirty: HTMLElement;
-  status: HTMLElement;
-}
+type PanelCodeEditor = CodeEditorView;
 
 const CODE_LINE_HEIGHT = 17;
-const codeBuffers = new Map<string, PanelCodeBuffer>();
+const codeBuffers = new Map<string, CodeBuffer>();
 const codeEditors = new Map<string, PanelCodeEditor>();
 const codeOpen = new Set<string>();
 const codeReveal = new Map<string, number>();
+let panelDirtySignature = '';
+let panelCloseAction: 'save' | 'discard' | null = null;
+let panelCloseSource: 'guard' | 'main' | null = null;
+let panelCloseReturnFocus: HTMLElement | null = null;
+
+function syncPanelDirtyPaths(): void {
+  const paths = dirtyCodePaths(codeBuffers.values());
+  const signature = JSON.stringify(paths);
+  if (signature === panelDirtySignature) return;
+  panelDirtySignature = signature;
+  ipcRenderer.send(BROWSER_PANEL_CHANNELS.codeDirty, paths);
+}
+
+function showPanelCloseGuard(paths: readonly string[], error: string | null = null): void {
+  const guard = element('panel-close-guard');
+  if (guard.hidden) {
+    panelCloseReturnFocus =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  }
+  const list = element('panel-close-paths');
+  list.replaceChildren();
+  for (const path of paths) {
+    const item = document.createElement('li');
+    item.textContent = path;
+    list.append(item);
+  }
+  const errorNode = element('panel-close-error');
+  errorNode.hidden = error === null;
+  errorNode.textContent = error ?? '';
+  element('panel-content').inert = true;
+  guard.hidden = false;
+  element<HTMLButtonElement>('panel-close-save').focus();
+}
+
+function hidePanelCloseGuard(): void {
+  element('panel-close-guard').hidden = true;
+  element('panel-content').inert = false;
+  const previous = panelCloseReturnFocus;
+  panelCloseReturnFocus = null;
+  if (previous?.isConnected === true) previous.focus();
+}
+
+function discardAllPanelCode(): void {
+  for (const buffer of codeBuffers.values()) {
+    if (!buffer.dirty) continue;
+    discardCodeBuffer(buffer);
+    for (const view of codeEditors.values()) {
+      if (view.wrap.dataset.codePath === buffer.path) view.editor.value = buffer.text;
+    }
+    syncCodePath(buffer.path);
+  }
+  syncPanelDirtyPaths();
+}
+
+function setPanelCloseActionsDisabled(disabled: boolean): void {
+  for (const id of ['panel-close-save', 'panel-close-discard', 'panel-close-cancel']) {
+    element<HTMLButtonElement>(id).disabled = disabled;
+  }
+}
+
+async function runPanelCloseAction(
+  action: 'save' | 'discard',
+  source: 'guard' | 'main',
+): Promise<void> {
+  if (panelCloseAction !== null) return;
+  panelCloseAction = action;
+  panelCloseSource = source;
+  setPanelCloseActionsDisabled(true);
+  let completed = false;
+  try {
+    const ok = action === 'save' ? await saveAllPanelCode() : true;
+    if (action === 'discard') discardAllPanelCode();
+    if (!ok) {
+      showPanelCloseGuard(
+        dirtyCodePaths(codeBuffers.values()),
+        'No se pudieron guardar todos los archivos. Recarga los conflictos o inténtalo de nuevo.',
+      );
+      if (source === 'main') ipcRenderer.send(BROWSER_PANEL_CHANNELS.codeResult, false);
+      return;
+    }
+    hidePanelCloseGuard();
+    if (source === 'main') ipcRenderer.send(BROWSER_PANEL_CHANNELS.codeResult, true);
+    else completed = true;
+  } finally {
+    panelCloseAction = null;
+    panelCloseSource = null;
+    setPanelCloseActionsDisabled(false);
+  }
+  if (completed) {
+    ipcRenderer.send(BROWSER_PANEL_CHANNELS.mapCloseDecision, { decision: action });
+  }
+}
 
 function syncCodeEditor(view: PanelCodeEditor, path: string): void {
   const buffer = codeBuffers.get(path);
-  const ready = buffer !== undefined && !buffer.loading;
-  view.editor.readOnly = !ready;
-  view.editor.placeholder = ready ? '' : 'Cargando el archivo completo…';
-  if (ready && buffer !== undefined && document.activeElement !== view.editor) {
-    view.editor.value = buffer.text;
-  }
-  const conflict = buffer?.conflict ?? false;
-  view.save.hidden = conflict;
-  view.save.disabled = !ready || !(buffer?.dirty ?? false);
-  view.reload.hidden = !conflict;
-  view.overwrite.hidden = !conflict;
-  view.dirty.hidden = !(buffer?.dirty ?? false);
-  const error = buffer?.error ?? null;
-  view.status.hidden = error === null;
-  view.status.textContent = error ?? '';
+  syncCodeEditorView(
+    view,
+    {
+      loading: buffer === undefined || buffer.loading,
+      dirty: buffer?.dirty ?? false,
+      conflict: buffer?.conflict ?? false,
+      error: buffer?.error ?? null,
+    },
+    buffer?.text ?? '',
+    true,
+  );
 }
 
 function syncCodePath(path: string): void {
@@ -393,17 +455,8 @@ function syncCodePath(path: string): void {
 
 async function loadPanelCode(path: string, revealLine: number): Promise<void> {
   const existing = codeBuffers.get(path);
-  if (existing !== undefined && (existing.loading || existing.error === null)) return;
-  const buffer: PanelCodeBuffer = {
-    path,
-    text: '',
-    baseText: '',
-    baseMtimeMs: 0,
-    dirty: false,
-    loading: true,
-    error: null,
-    conflict: false,
-  };
+  if (!codeNeedsLoad(existing)) return;
+  const buffer = createCodeBuffer(path);
   codeBuffers.set(path, buffer);
   codeReveal.set(path, revealLine);
   syncCodePath(path);
@@ -411,16 +464,14 @@ async function loadPanelCode(path: string, revealLine: number): Promise<void> {
     path,
   })) as IpcResult<FileContent>;
   if (codeBuffers.get(path) !== buffer) return;
-  buffer.loading = false;
   if (!result.ok) {
-    buffer.error = result.error.message;
+    failCodeBufferLoad(buffer, result.error.message);
     syncCodePath(path);
     return;
   }
-  buffer.text = result.value.content;
-  buffer.baseText = result.value.content;
-  buffer.baseMtimeMs = result.value.mtimeMs;
+  loadCodeBufferValue(buffer, result.value.content, result.value.mtimeMs);
   syncCodePath(path);
+  syncPanelDirtyPaths();
   const reveal = codeReveal.get(path);
   if (reveal === undefined) return;
   codeReveal.delete(path);
@@ -434,26 +485,25 @@ async function savePanelCode(path: string, force = false): Promise<boolean> {
   const buffer = codeBuffers.get(path);
   if (buffer === undefined || buffer.loading) return false;
   if (buffer.conflict && !force) return false;
+  const content = buffer.text;
   const result = (await ipcRenderer.invoke(IPC_CHANNELS.saveFile, {
     path,
-    content: buffer.text,
+    content,
     baseMtimeMs: buffer.baseMtimeMs,
   })) as IpcResult<FileSaveResult>;
   if (codeBuffers.get(path) !== buffer) return false;
   if (!result.ok) {
-    buffer.conflict = result.error.code === ERROR_CODES.FILE_CONFLICT;
-    buffer.error = buffer.conflict
-      ? 'El archivo cambió en disco. Recarga o guarda encima.'
-      : result.error.message;
+    failCodeBufferSave(
+      buffer,
+      result.error.message,
+      result.error.code === ERROR_CODES.FILE_CONFLICT,
+    );
     syncCodePath(path);
     return false;
   }
-  buffer.baseText = buffer.text;
-  buffer.baseMtimeMs = result.value.mtimeMs;
-  buffer.dirty = false;
-  buffer.conflict = false;
-  buffer.error = null;
+  saveCodeBufferValue(buffer, content, result.value.mtimeMs);
   syncCodePath(path);
+  syncPanelDirtyPaths();
   return true;
 }
 
@@ -473,21 +523,25 @@ async function overwritePanelCode(path: string): Promise<void> {
 }
 
 async function reloadPanelCode(path: string): Promise<void> {
+  if (codeBuffers.get(path)?.dirty === true) return;
   codeBuffers.delete(path);
+  syncPanelDirtyPaths();
   await loadPanelCode(path, 0);
 }
 
-async function saveAllPanelCode(): Promise<void> {
+async function saveAllPanelCode(): Promise<boolean> {
   for (const buffer of [...codeBuffers.values()]) {
     if (!buffer.dirty) continue;
     const saved = await savePanelCode(buffer.path);
-    if (!saved) return;
+    if (!saved) return false;
   }
+  return [...codeBuffers.values()].every((buffer) => !buffer.dirty);
 }
 
 function savePanelCodeFromKeyboard(): void {
   const active = document.activeElement;
   if (active instanceof HTMLTextAreaElement && active.classList.contains('panel-editor')) {
+    if (active.readOnly) return;
     const path = active.dataset.codePath;
     if (path !== undefined) {
       void savePanelCode(path);
@@ -497,58 +551,42 @@ function savePanelCodeFromKeyboard(): void {
   void saveAllPanelCode();
 }
 
-function codeButton(label: string, onClick: () => void): HTMLButtonElement {
-  const button = document.createElement('button');
-  button.type = 'button';
-  button.className = 'panel-save';
-  button.textContent = label;
-  button.addEventListener('click', onClick);
-  return button;
+function buildCodeEditor(container: HTMLElement, path: string): PanelCodeEditor {
+  const view = createCodeEditor({
+    path,
+    value: codeBuffers.get(path)?.text ?? '',
+    pathOnWrap: true,
+    classes: {
+      wrap: 'panel-edit',
+      editor: 'panel-editor',
+      button: 'panel-save',
+      dirty: 'panel-dirty',
+      status: 'panel-edit-status',
+      bar: 'panel-savebar',
+    },
+    onInput: (value) => {
+      const buffer = codeBuffers.get(path);
+      if (buffer === undefined) return;
+      editCodeBuffer(buffer, value);
+      syncCodePath(path);
+      syncPanelDirtyPaths();
+    },
+    onSave: () => {
+      void savePanelCode(path);
+    },
+    onReload: () => {
+      void reloadPanelCode(path);
+    },
+    onOverwrite: () => {
+      void overwritePanelCode(path);
+    },
+  });
+  container.replaceChildren(view.wrap);
+  return view;
 }
 
-function buildCodeEditor(container: HTMLElement, path: string): PanelCodeEditor {
-  const wrap = document.createElement('div');
-  wrap.className = 'panel-edit';
-  wrap.dataset.codePath = path;
-  const editor = document.createElement('textarea');
-  editor.className = 'panel-editor';
-  editor.spellcheck = false;
-  editor.wrap = 'off';
-  editor.dataset.codePath = path;
-  editor.setAttribute('aria-label', `Código de ${path}`);
-  const dirty = document.createElement('span');
-  dirty.className = 'panel-dirty';
-  dirty.textContent = 'Sin guardar';
-  const status = document.createElement('span');
-  status.className = 'panel-edit-status';
-  const view: PanelCodeEditor = {
-    wrap,
-    editor,
-    save: codeButton('Guardar · Ctrl+S', () => {
-      void savePanelCode(path);
-    }),
-    reload: codeButton('Recargar', () => {
-      void reloadPanelCode(path);
-    }),
-    overwrite: codeButton('Guardar encima', () => {
-      void overwritePanelCode(path);
-    }),
-    dirty,
-    status,
-  };
-  editor.addEventListener('input', () => {
-    const buffer = codeBuffers.get(path);
-    if (buffer === undefined) return;
-    buffer.text = editor.value;
-    buffer.dirty = buffer.text !== buffer.baseText;
-    syncCodePath(path);
-  });
-  const bar = document.createElement('div');
-  bar.className = 'panel-savebar';
-  bar.append(view.save, view.reload, view.overwrite, dirty, status);
-  wrap.append(editor, bar);
-  container.replaceChildren(wrap);
-  return view;
+function isRemoteCodeFile(file: string): boolean {
+  return /^[a-z][a-z\d+.-]*:\/\//i.test(file) && !file.toLowerCase().startsWith('file://');
 }
 
 // El código se muestra plegado y se edita sobre el archivo completo: el bloque del snapshot
@@ -589,6 +627,42 @@ function renderCode(
   }
   container.hidden = !open;
   if (!open) return;
+
+  if (isRemoteCodeFile(block.file)) {
+    codeEditors.delete(key);
+    const value = block.lines.map((line) => line.text).join('\n');
+    const existing = container.querySelector<HTMLTextAreaElement>(
+      'textarea.panel-editor[readonly]',
+    );
+    const editor =
+      existing?.parentElement === container ? existing : document.createElement('textarea');
+    if (editor.parentElement !== container) {
+      editor.className = 'panel-editor';
+      editor.readOnly = true;
+      editor.spellcheck = false;
+      editor.wrap = 'off';
+      const capturedNote = document.createElement('div');
+      capturedNote.className = 'code-note';
+      capturedNote.textContent =
+        'Código capturado de la página. No se edita porque el archivo no pertenece al workspace abierto.';
+      container.replaceChildren(editor, capturedNote);
+    }
+    const active = document.activeElement === editor;
+    const selectionStart = editor.selectionStart;
+    const selectionEnd = editor.selectionEnd;
+    const scrollTop = editor.scrollTop;
+    editor.setAttribute('aria-label', `Código capturado de ${block.file}`);
+    if (editor.value !== value) {
+      editor.value = value;
+      editor.setSelectionRange(
+        Math.min(selectionStart, value.length),
+        Math.min(selectionEnd, value.length),
+      );
+      if (active) editor.focus({ preventScroll: true });
+      editor.scrollTop = scrollTop;
+    }
+    return;
+  }
 
   const existing = codeEditors.get(key);
   const view =
@@ -665,7 +739,7 @@ function sqlResultNode(result: InspectionSqlResult): HTMLElement {
   const head = document.createElement('div');
   head.className = 'result-head';
   const driver = document.createElement('span');
-  driver.textContent = `${result.driver} · ${clock(result.observedAt)}`;
+  driver.textContent = `${result.driver} · ${formatClock(result.observedAt, 'seconds')}`;
   const count = document.createElement('span');
   count.className = 'result-count';
   count.textContent = result.rowCount === 1 ? '1 fila' : `${String(result.rowCount)} filas`;
@@ -769,7 +843,7 @@ function queryNode(
     parts.push(document.createTextNode(query.callMethod));
   }
   if (query.observedAt !== null) {
-    parts.push(document.createTextNode(clock(query.observedAt)));
+    parts.push(document.createTextNode(formatClock(query.observedAt, 'seconds')));
   }
   if (query.line > 0) {
     const label = `línea ${String(query.line)}`;
@@ -806,11 +880,11 @@ function queryNode(
 function queriesEmptyText(card: InspectionCard): string {
   if (card.backend === null) {
     return card.endpoint !== null
-      ? 'Sin SQL asociado a este elemento: la petición no tiene ruta backend resuelta.'
-      : 'Sin SQL asociado a este elemento: no hay petición enlazada.';
+      ? 'Sin SQL asociado a este elemento. No se pudo identificar la ruta del backend.'
+      : 'Sin SQL asociado a este elemento. No hay ninguna petición enlazada.';
   }
   if (!card.backend.resolved) {
-    return 'Sin SQL asociado a este elemento: el manejador de la ruta no está resuelto.';
+    return 'Sin SQL asociado a este elemento. No se identificó el manejador de la ruta.';
   }
   return 'Sin SQL en el manejador de esta ruta.';
 }
@@ -835,18 +909,6 @@ function renderQueries(card: InspectionCard): void {
         : null;
     container.append(queryNode(query, backend?.file ?? null, endLine));
   }
-}
-
-type SequenceTone = 'normal' | 'ok' | 'error';
-
-interface SequenceStep {
-  at: number | null;
-  tag: string;
-  text: string;
-  tone: SequenceTone;
-  file?: string | null;
-  line?: number | null;
-  endLine?: number | null;
 }
 
 function sameBackend(card: InspectionCard, request: InspectionRequest): boolean {
@@ -929,12 +991,7 @@ function requestSteps(card: InspectionCard, request: InspectionRequest): Sequenc
     });
   }
 
-  steps.sort((left, right) => {
-    if (left.at === null) return right.at === null ? 0 : 1;
-    if (right.at === null) return -1;
-    return left.at - right.at;
-  });
-  return steps;
+  return sortSequenceSteps(steps);
 }
 
 function renderSequence(card: InspectionCard, request: InspectionRequest | null): void {
@@ -946,7 +1003,7 @@ function renderSequence(card: InspectionCard, request: InspectionRequest | null)
     row.className = step.tone === 'normal' ? 'seq-item' : `seq-item is-${step.tone}`;
     const time = document.createElement('span');
     time.className = 'seq-time';
-    time.textContent = step.at === null ? '—' : clock(step.at);
+    time.textContent = step.at === null ? '—' : formatClock(step.at, 'seconds');
     const tag = document.createElement('span');
     tag.className = 'seq-tag';
     tag.textContent = step.tag;
@@ -1174,6 +1231,574 @@ function renderBackend(card: InspectionCard): void {
   renderCode(element('backend-code'), card.backend.code, card.backend.codeNote, highlight);
 }
 
+function codeNodeTypeLabel(node: InspectionCodeTreeNode): string {
+  switch (node.nodeType) {
+    case 1:
+      return 'elemento';
+    case 3:
+      return 'texto';
+    case 8:
+      return 'comentario';
+    case 9:
+      return 'documento';
+    case 10:
+      return 'doctype';
+    case 11:
+      return 'fragmento';
+    default:
+      return `nodo ${String(node.nodeType)}`;
+  }
+}
+
+function codeNodeText(node: InspectionCodeTreeNode): string {
+  if (node.nodeType === 3) return `"${node.value ?? ''}"`;
+  if (node.nodeType === 8) return `<!-- ${node.value ?? ''} -->`;
+  if (node.nodeType === 10)
+    return `<!DOCTYPE ${node.name}${node.value === null ? '' : ` ${node.value}`}>`;
+  if (node.nodeType === 9) return '#document';
+  if (node.nodeType === 11) return '#document-fragment';
+  return `<${node.name}>`;
+}
+
+function appendCodeTreeLabel(target: HTMLElement, node: InspectionCodeTreeNode): void {
+  const tag = document.createElement('span');
+  tag.className = 'code-tree-tag';
+  tag.textContent = codeNodeText(node);
+  target.append(tag);
+  if (node.nodeType !== 1) return;
+  for (const attribute of node.attributes) {
+    target.append(document.createTextNode(' '));
+    const name = document.createElement('span');
+    name.className = 'code-tree-attr';
+    name.textContent = attribute.name;
+    target.append(name, document.createTextNode(`="${attribute.value}"`));
+  }
+  if (node.value !== null && node.value !== '') {
+    const text = document.createElement('span');
+    text.className = 'code-tree-text';
+    text.textContent = ` ${node.value.slice(0, 120)}`;
+    target.append(text);
+  }
+}
+
+async function codeInvoke<T>(channel: string, payload: unknown): Promise<T> {
+  const result = (await ipcRenderer.invoke(channel, payload)) as IpcResult<T>;
+  if (!result.ok) throw new Error(result.error.message);
+  return result.value;
+}
+
+function setCodeError(message: string | null): void {
+  const error = element('code-error');
+  error.hidden = message === null;
+  error.textContent = message ?? '';
+}
+
+function registerCodeNodes(nodes: InspectionCodeTreeNode[], parentId: number | null = null): void {
+  for (const node of nodes) {
+    codeNodes.set(node.id, parentId === null ? node : { ...node, parentId });
+    registerCodeNodes(node.children, node.id);
+  }
+}
+
+function codeSearchText(node: InspectionCodeTreeNode): string {
+  return [
+    node.name,
+    node.value ?? '',
+    ...node.attributes.flatMap((attribute) => [attribute.name, attribute.value]),
+  ]
+    .join(' ')
+    .toLowerCase();
+}
+
+function renderCodeTree(): void {
+  const tree = element('code-tree');
+  const empty = element('code-empty');
+  tree.replaceChildren();
+  const root = codeRootId === null ? undefined : codeNodes.get(codeRootId);
+  const query = element<HTMLInputElement>('code-search').value.trim().toLowerCase();
+  empty.hidden = root !== undefined;
+  if (root === undefined) return;
+  const walk = (node: InspectionCodeTreeNode, depth: number): void => {
+    const row = document.createElement('div');
+    row.className = 'code-tree-row';
+    row.style.paddingLeft = `${String(depth * 12)}px`;
+    if (node.id === codeSelectedId) row.classList.add('is-selected');
+    if (query !== '' && codeSearchText(node).includes(query)) row.classList.add('is-match');
+    const expander = document.createElement('button');
+    expander.type = 'button';
+    expander.className = 'code-tree-expander';
+    expander.textContent = node.childNodeCount === 0 ? '' : codeExpanded.has(node.id) ? '▾' : '▸';
+    expander.tabIndex = node.childNodeCount === 0 ? -1 : 0;
+    expander.setAttribute(
+      'aria-label',
+      codeExpanded.has(node.id) ? 'Contraer nodo' : 'Expandir nodo',
+    );
+    expander.addEventListener('click', () => {
+      if (codeExpanded.has(node.id)) codeExpanded.delete(node.id);
+      else codeExpanded.add(node.id);
+      renderCodeTree();
+      if (codeExpanded.has(node.id) && node.children.length === 0 && node.childNodeCount > 0) {
+        void loadCodeChildren(node.id);
+      }
+    });
+    const label = document.createElement('button');
+    label.type = 'button';
+    label.className = 'code-tree-label';
+    label.dataset.codeNodeId = String(node.id);
+    appendCodeTreeLabel(label, node);
+    label.addEventListener('click', () => void selectCodeNode(node.id));
+    label.addEventListener('keydown', (event) => {
+      if (event.key === 'ArrowRight') {
+        event.preventDefault();
+        codeExpanded.add(node.id);
+        renderCodeTree();
+        if (node.children.length === 0 && node.childNodeCount > 0) void loadCodeChildren(node.id);
+      } else if (event.key === 'ArrowLeft') {
+        event.preventDefault();
+        codeExpanded.delete(node.id);
+        renderCodeTree();
+      } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        const labels = Array.from(tree.querySelectorAll<HTMLButtonElement>('.code-tree-label'));
+        const index = labels.indexOf(label);
+        const next = labels[index + (event.key === 'ArrowDown' ? 1 : -1)];
+        next?.focus();
+      }
+    });
+    row.append(expander, label);
+    tree.append(row);
+    if (!codeExpanded.has(node.id)) return;
+    const children = document.createElement('div');
+    children.className = 'code-tree-children';
+    for (const child of node.children) walk(child, depth + 1);
+    if (node.childNodeCount > node.children.length) {
+      const loading = document.createElement('div');
+      loading.className = 'code-tree-text';
+      loading.style.paddingLeft = `${String((depth + 1) * 12)}px`;
+      loading.textContent = 'Cargando hijos…';
+      children.append(loading);
+    }
+    tree.append(children);
+  };
+  walk(root, 0);
+}
+
+async function loadCodeChildren(nodeId: number): Promise<void> {
+  try {
+    const result = await codeInvoke<InspectionCodeTreeResult>(BROWSER_PANEL_CHANNELS.codeTree, {
+      nodeId,
+    });
+    registerCodeNodes(result.nodes, nodeId);
+    const node = codeNodes.get(nodeId);
+    if (node !== undefined) node.children = result.nodes;
+    renderCodeTree();
+  } catch (error) {
+    setCodeError(error instanceof Error ? error.message : String(error));
+  }
+}
+
+async function reloadCodeTree(preserveSelection = true): Promise<void> {
+  const sequence = ++codeLoadSequence;
+  try {
+    const result = await codeInvoke<InspectionCodeTreeResult>(BROWSER_PANEL_CHANNELS.codeTree, {});
+    if (sequence !== codeLoadSequence || !codeMode) return;
+    codeRootId = result.rootId;
+    codeNodes.clear();
+    registerCodeNodes(result.nodes);
+    if (result.rootId !== null) codeExpanded.add(result.rootId);
+    if (!preserveSelection || (codeSelectedId !== null && !codeNodes.has(codeSelectedId))) {
+      codeSelectedId = preserveSelection ? result.rootId : null;
+    }
+    renderCodeTree();
+    element('code-status').textContent = `${String(codeNodes.size)} nodos cargados`;
+    if (codeSelectedId !== null) await selectCodeNode(codeSelectedId, false);
+  } catch (error) {
+    setCodeError(error instanceof Error ? error.message : String(error));
+    element('code-status').textContent = 'DOM no disponible';
+  }
+}
+
+function codeActionAvailability(node: InspectionCodeTreeNode | null): void {
+  document
+    .querySelectorAll<HTMLButtonElement>('#code-actions button[data-code-action]')
+    .forEach((button) => {
+      const action = button.dataset.codeAction;
+      button.disabled =
+        node === null ||
+        (action === 'edit-text' && node.nodeType !== 3) ||
+        ((action === 'edit-attribute' || action === 'edit-html') && node.nodeType !== 1);
+    });
+}
+
+async function selectCodeNode(nodeId: number, selectEvidence = true): Promise<void> {
+  codeSelectedId = nodeId;
+  const node = codeNodes.get(nodeId) ?? null;
+  codeCurrentNode = node;
+  element('code-node-summary').textContent =
+    node === null
+      ? 'El nodo seleccionado ya no existe.'
+      : `${codeNodeTypeLabel(node)} · id ${String(node.id)} · ${codeNodeText(node)}`;
+  codeActionAvailability(node);
+  renderCodeTree();
+  if (selectEvidence) {
+    codeEvidenceCardId = null;
+    if (node?.nodeType !== 1) renderCodeEvidence(null);
+  }
+  if (node === null) return;
+  try {
+    if (selectEvidence && node.nodeType === 1) {
+      codeEvidenceCardId = null;
+      const card = await codeInvoke<InspectionCard>(BROWSER_PANEL_CHANNELS.codeSelect, { nodeId });
+      codeEvidenceCardId = card.id;
+      renderCodeEvidence(card);
+    }
+    codeCurrentDetail = null;
+    const detail = await codeInvoke<InspectionCodeDetail>(BROWSER_PANEL_CHANNELS.codeDetail, {
+      nodeId,
+    });
+    codeCurrentDetail = detail;
+    renderCodeDetail();
+    await runCodeCommand({ action: 'highlight', nodeId }, false);
+  } catch (error) {
+    setCodeError(error instanceof Error ? error.message : String(error));
+  }
+}
+
+function showCodeTab(tab: string): void {
+  document.querySelectorAll<HTMLButtonElement>('[data-code-tab]').forEach((button) => {
+    const active = button.dataset.codeTab === tab;
+    button.classList.toggle('is-on', active);
+    button.setAttribute('aria-selected', String(active));
+  });
+  document.querySelectorAll<HTMLElement>('[data-code-panel]').forEach((panel) => {
+    panel.hidden = panel.dataset.codePanel !== tab;
+  });
+}
+
+function renderCodeBox(detail: InspectionCodeDetail): void {
+  const box = element('code-box');
+  box.replaceChildren();
+  const model = detail.boxModel;
+  if (model === null) {
+    const empty = document.createElement('div');
+    empty.className = 'note';
+    empty.textContent = 'Sin modelo de caja para este nodo.';
+    box.append(empty);
+    return;
+  }
+  for (const label of ['content', 'padding', 'border', 'margin'] as const) {
+    const quad = model[label][0];
+    const cell = document.createElement('div');
+    cell.className = 'code-box-cell';
+    const title = document.createElement('strong');
+    title.textContent = label;
+    cell.append(
+      title,
+      document.createTextNode(
+        quad === undefined
+          ? '—'
+          : `${String(Math.round(quad.x))}, ${String(Math.round(quad.y))} · ${String(Math.round(quad.width))} × ${String(Math.round(quad.height))}`,
+      ),
+    );
+    box.append(cell);
+  }
+}
+
+function openCodeEditor(action: string, label: string, value: string, name?: string): void {
+  element('code-editor').hidden = false;
+  element('code-editor').dataset.action = action;
+  element('code-editor').dataset.name = name ?? '';
+  element('code-editor-label').textContent = label;
+  element<HTMLTextAreaElement>('code-editor-input').value = value;
+  element<HTMLTextAreaElement>('code-editor-input').focus();
+}
+
+async function runCodeCommand(command: InspectionCodeCommand, refresh = true): Promise<void> {
+  try {
+    setCodeError(null);
+    await codeInvoke<void>(BROWSER_PANEL_CHANNELS.codeCommand, command);
+    if (!refresh || codeSelectedId === null) return;
+    if (command.action === 'remove') {
+      codeSelectedId = codeCurrentNode?.parentId ?? codeRootId;
+    }
+    await reloadCodeTree();
+  } catch (error) {
+    setCodeError(error instanceof Error ? error.message : String(error));
+  }
+}
+
+function renderCodeDetail(): void {
+  const detail = codeCurrentDetail;
+  const node = codeCurrentNode;
+  renderCodeBox(
+    detail ?? {
+      outerHTML: null,
+      jsPath: null,
+      boxModel: null,
+      matchedRules: [],
+      computedStyles: [],
+      listeners: [],
+      accessibility: [],
+    },
+  );
+  const rules = element('code-rules');
+  rules.replaceChildren();
+  if (detail !== null) {
+    for (const rule of detail.matchedRules) {
+      const card = document.createElement('div');
+      card.className = 'code-rule';
+      const head = document.createElement('div');
+      head.className = 'code-rule-head';
+      head.textContent = rule.selector;
+      const origin = document.createElement('span');
+      origin.className = 'code-rule-origin';
+      origin.textContent = `${rule.origin}${rule.url === null ? '' : ` · ${rule.url}`}`;
+      head.append(origin);
+      card.append(head);
+      for (const property of rule.properties) {
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'code-property';
+        if (property.disabled) row.classList.add('is-disabled');
+        const name = document.createElement('span');
+        name.className = 'code-property-name';
+        name.textContent = `${property.name}:`;
+        const value = document.createElement('span');
+        value.className = 'code-property-value';
+        value.textContent = `${property.value}${property.important ? ' !important' : ''}`;
+        row.append(name, value);
+        row.addEventListener('click', () => {
+          if (node === null || property.styleSheetId === null || property.range === null) {
+            setCodeError('Esta propiedad no permite edición directa.');
+            return;
+          }
+          openCodeEditor('style', `Editar ${property.name}`, property.value, property.name);
+          element('code-editor').dataset.styleSheetId = property.styleSheetId;
+          element('code-editor').dataset.range = JSON.stringify(property.range);
+        });
+        card.append(row);
+      }
+      rules.append(card);
+    }
+  }
+  if (rules.childElementCount === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'empty';
+    empty.textContent = 'Sin reglas CSS que coincidan.';
+    rules.append(empty);
+  }
+  renderCodeComputed();
+  renderCodeListeners();
+  renderCodeAccessibility();
+  element('code-outer-html').textContent = detail?.outerHTML ?? 'Sin HTML externo.';
+  element('code-js-path').textContent = detail?.jsPath ?? 'Sin ruta JavaScript para este nodo.';
+}
+
+function renderCodeComputed(): void {
+  const target = element('code-computed');
+  target.replaceChildren();
+  const query = element<HTMLInputElement>('code-computed-search').value.trim().toLowerCase();
+  const styles = (codeCurrentDetail?.computedStyles ?? []).filter(
+    (style) =>
+      style.name.toLowerCase().includes(query) || style.value.toLowerCase().includes(query),
+  );
+  for (const style of styles) {
+    const row = document.createElement('div');
+    row.className = 'code-list-row';
+    const name = document.createElement('span');
+    name.textContent = style.name;
+    const value = document.createElement('span');
+    value.textContent = style.value;
+    row.append(name, value);
+    target.append(row);
+  }
+  if (styles.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'empty';
+    empty.textContent = 'Sin estilos computados que coincidan.';
+    target.append(empty);
+  }
+}
+
+function renderCodeListeners(): void {
+  const target = element('code-listeners');
+  target.replaceChildren();
+  const listeners = codeCurrentDetail?.listeners ?? [];
+  for (const listener of listeners) {
+    const row = document.createElement('div');
+    row.className = 'code-list-row';
+    const type = document.createElement('span');
+    type.textContent = listener.type;
+    const detail = document.createElement('span');
+    const flags = [
+      listener.useCapture ? 'captura' : null,
+      listener.passive ? 'pasivo' : null,
+      listener.once ? 'una vez' : null,
+    ].filter((flag): flag is string => flag !== null);
+    const location =
+      listener.lineNumber === null
+        ? ''
+        : ` · ${listener.scriptId ?? ''}:${String(listener.lineNumber)}:${String(listener.columnNumber ?? 0)}`;
+    detail.textContent = `${flags.join(' · ')}${location}${listener.handler === null ? '' : ` · ${listener.handler}`}`;
+    row.append(type, detail);
+    target.append(row);
+  }
+  if (listeners.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'empty';
+    empty.textContent = 'No se encontraron manejadores de eventos en este nodo.';
+    target.append(empty);
+  }
+}
+
+function renderCodeAccessibility(): void {
+  const target = element('code-accessibility');
+  target.replaceChildren();
+  const nodes = codeCurrentDetail?.accessibility ?? [];
+  for (const node of nodes) {
+    const row = document.createElement('div');
+    row.className = 'code-list-row';
+    const role = document.createElement('span');
+    role.textContent = node.role ?? 'sin rol';
+    const detail = document.createElement('span');
+    detail.textContent = [node.name, node.value, node.description]
+      .filter((value): value is string => value !== null)
+      .join(' · ');
+    row.append(role, detail);
+    target.append(row);
+  }
+  if (nodes.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'empty';
+    empty.textContent = 'Sin nodos de accesibilidad para este elemento.';
+    target.append(empty);
+  }
+}
+
+function codeSection(title: string): HTMLElement {
+  const section = document.createElement('section');
+  const heading = document.createElement('h3');
+  heading.textContent = title;
+  section.append(heading);
+  return section;
+}
+
+function renderCodeEvidence(card: InspectionCard | null): void {
+  const target = element('code-evidence-content');
+  if (document.activeElement instanceof HTMLElement && target.contains(document.activeElement))
+    return;
+  target.replaceChildren();
+  if (card === null) {
+    const empty = document.createElement('div');
+    empty.className = 'empty';
+    empty.textContent = 'Selecciona un elemento para resolver frontend, backend, JSON y SQL.';
+    target.append(empty);
+    return;
+  }
+  const title = document.createElement('div');
+  title.className = 'value';
+  title.textContent = `<${card.element.tag}> ${card.element.text ?? ''}`.trim();
+  target.append(title);
+  if (card.evidence.length > 0) {
+    const chips = document.createElement('div');
+    chips.className = 'chips';
+    for (const evidence of card.evidence) {
+      const chip = document.createElement('span');
+      chip.className = `chip ${evidence.toLowerCase()}`;
+      chip.textContent = evidence;
+      chips.append(chip);
+    }
+    target.append(chips);
+  }
+  if (card.elementInfo !== null) {
+    const html = codeSection('HTML/CSS');
+    html.append(kvRow('Selector', elementSelectorLabel(card.elementInfo)));
+    html.append(kvRow('Tamaño', elementSizeLabel(card.elementInfo)));
+    for (const group of elementStyleGroups(card.elementInfo.styles)) {
+      html.append(kvRow(group.label, group.value));
+    }
+    target.append(html);
+  }
+  if (card.handler !== null) {
+    const frontend = codeSection('Frontend');
+    frontend.append(kvRow('Manejador', handlerLabel(card.handler.name, card.handler.profile)));
+    if (card.handler.code !== null) {
+      frontend.append(
+        codeLink(
+          `${card.handler.code.file}:${lineRange(card.handler.code)}`,
+          card.handler.code.file,
+          card.handler.code.startLine,
+          card.handler.code.endLine,
+        ),
+      );
+      const code = document.createElement('div');
+      code.id = 'code-handler-evidence';
+      code.className = 'code-evidence-code';
+      codeOpen.add(code.id);
+      renderCode(code, card.handler.code, null, card.handler.line);
+      frontend.append(code);
+    }
+    target.append(frontend);
+  }
+  if (card.backend !== null) {
+    const backend = codeSection('Backend');
+    backend.append(kvRow('Ruta', `${card.backend.method} ${card.backend.routePath}`));
+    backend.append(
+      codeLink(
+        `${card.backend.file}:${String(card.backend.line)}`,
+        card.backend.file,
+        card.backend.line,
+        card.backend.endLine,
+      ),
+    );
+    if (card.backend.code !== null) {
+      const code = document.createElement('div');
+      code.id = 'code-backend-evidence';
+      code.className = 'code-evidence-code';
+      codeOpen.add(code.id);
+      renderCode(code, card.backend.code, card.backend.codeNote, card.backend.line);
+      backend.append(code);
+    }
+    target.append(backend);
+  }
+  if (card.requests.length > 0) {
+    const json = codeSection('JSON · peticiones de fondo');
+    for (const request of card.requests) {
+      json.append(
+        requestNode(card, request, request.id === card.selectedRequestId, (id) => {
+          ipcRenderer.send(BROWSER_PANEL_CHANNELS.selectRequest, id);
+        }),
+      );
+    }
+    target.append(json);
+  }
+  if (card.queries.length > 0) {
+    const sql = codeSection('SQL');
+    for (const query of card.queries) {
+      sql.append(queryNode(query, card.backend?.file ?? null, card.backend?.endLine ?? null));
+    }
+    target.append(sql);
+  }
+  if (card.execution !== null) {
+    const execution = codeSection('Ejecución observada');
+    execution.append(
+      codeLink(
+        `${card.execution.file}:${String(card.execution.line)}`,
+        card.execution.file,
+        card.execution.line,
+        card.execution.line,
+      ),
+    );
+    target.append(execution);
+  }
+  if (card.note !== null) {
+    const note = document.createElement('div');
+    note.className = 'note';
+    note.textContent = card.note;
+    target.append(note);
+  }
+}
+
 function render(
   card: InspectionCard | null,
   runtime: InspectionRuntime,
@@ -1189,7 +1814,6 @@ function render(
   if (card === null) {
     content.hidden = true;
     idle.hidden = false;
-    element('level').textContent = 'N0';
     return;
   }
 
@@ -1274,37 +1898,382 @@ function render(
   const note = element('note');
   note.hidden = card.note === null;
   note.textContent = card.note ?? '';
-  element('level').textContent = card.level;
   element('status').textContent = statusLabel(card);
+  if (codeMode && codeEvidenceCardId !== null && card.id === codeEvidenceCardId)
+    renderCodeEvidence(card);
 }
 
 window.addEventListener('DOMContentLoaded', () => {
-  const openMap = (): void => {
-    ipcRenderer.send(BROWSER_PANEL_CHANNELS.map, true);
+  const domListeners = new AbortController();
+  element('panel-close-save').addEventListener(
+    'click',
+    () => void runPanelCloseAction('save', 'guard'),
+    {
+      signal: domListeners.signal,
+    },
+  );
+  element('panel-close-discard').addEventListener(
+    'click',
+    () => void runPanelCloseAction('discard', 'guard'),
+    {
+      signal: domListeners.signal,
+    },
+  );
+  element('panel-close-cancel').addEventListener(
+    'click',
+    () => {
+      const fromMain = panelCloseSource === 'main';
+      hidePanelCloseGuard();
+      ipcRenderer.send(BROWSER_PANEL_CHANNELS.mapCloseDecision, { decision: 'cancel' });
+      if (fromMain) ipcRenderer.send(BROWSER_PANEL_CHANNELS.codeResult, false);
+    },
+    { signal: domListeners.signal },
+  );
+  document
+    .getElementById('panel-detach')
+    ?.addEventListener('click', () => ipcRenderer.send(BROWSER_PANEL_CHANNELS.detach), {
+      signal: domListeners.signal,
+    });
+  document
+    .getElementById('panel-attach')
+    ?.addEventListener('click', () => ipcRenderer.send(BROWSER_PANEL_CHANNELS.attach), {
+      signal: domListeners.signal,
+    });
+
+  const resize = element<HTMLButtonElement>('panel-resize');
+  const syncPanelWidth = (): void => {
+    resize.setAttribute('aria-valuenow', String(window.innerWidth));
   };
-  document.getElementById('map-toggle')?.addEventListener('click', openMap);
-  document.getElementById('map-mode')?.addEventListener('click', openMap);
-  document.getElementById('request-search')?.addEventListener('input', () => {
-    render(currentCard, currentRuntime, currentMode);
-  });
-  document.querySelectorAll<HTMLButtonElement>('.mode[data-mode]').forEach((button) => {
-    button.addEventListener('click', () => {
-      const mode = button.dataset.mode;
-      if (isMode(mode)) {
-        ipcRenderer.send(BROWSER_PANEL_CHANNELS.setMode, mode);
+  syncPanelWidth();
+  window.addEventListener('resize', syncPanelWidth, { signal: domListeners.signal });
+  let resizeStartX = 0;
+  let resizeStartWidth = 0;
+  let resizePointerId = -1;
+  let lastResizeX = 0;
+  let pendingResizeWidth: number | null = null;
+  let resizeFrame = 0;
+  let resizing = false;
+  const flushResizeWidth = (): void => {
+    resizeFrame = 0;
+    if (pendingResizeWidth === null) return;
+    const nextWidth = pendingResizeWidth;
+    pendingResizeWidth = null;
+    if (nextWidth === window.innerWidth) return;
+    ipcRenderer.send(BROWSER_PANEL_CHANNELS.resize, nextWidth);
+  };
+  const setResizeWidth = (width: number): void => {
+    pendingResizeWidth = Math.max(160, Math.min(1200, Math.round(width)));
+    if (resizeFrame === 0) resizeFrame = requestAnimationFrame(flushResizeWidth);
+  };
+  const finishResize = (): void => {
+    if (!resizing) return;
+    resizing = false;
+    document.body.classList.remove('is-panel-resizing');
+    resize.classList.remove('is-active');
+    if (resize.hasPointerCapture(resizePointerId)) resize.releasePointerCapture(resizePointerId);
+    if (resizeFrame !== 0) {
+      cancelAnimationFrame(resizeFrame);
+      flushResizeWidth();
+    }
+  };
+  resize.addEventListener(
+    'pointerdown',
+    (event) => {
+      if (document.body.classList.contains('is-detached') || event.button !== 0) return;
+      event.preventDefault();
+      resizing = true;
+      resizePointerId = event.pointerId;
+      resizeStartX = event.screenX;
+      lastResizeX = event.screenX;
+      resizeStartWidth = element('panel').getBoundingClientRect().width;
+      resize.classList.add('is-active');
+      document.body.classList.add('is-panel-resizing');
+      resize.setPointerCapture(event.pointerId);
+    },
+    { signal: domListeners.signal },
+  );
+  resize.addEventListener(
+    'pointermove',
+    (event) => {
+      if (!resizing || event.pointerId !== resizePointerId) return;
+      if ((event.buttons & 1) === 0 || document.body.classList.contains('is-detached')) {
+        finishResize();
+        return;
       }
+      if (event.screenX === lastResizeX) return;
+      lastResizeX = event.screenX;
+      setResizeWidth(resizeStartWidth + resizeStartX - event.screenX);
+    },
+    { signal: domListeners.signal },
+  );
+  resize.addEventListener(
+    'pointerup',
+    (event) => {
+      if (event.pointerId === resizePointerId) finishResize();
+    },
+    { signal: domListeners.signal },
+  );
+  resize.addEventListener('pointercancel', finishResize, { signal: domListeners.signal });
+  resize.addEventListener('lostpointercapture', finishResize, { signal: domListeners.signal });
+  resize.addEventListener(
+    'keydown',
+    (event) => {
+      if (document.body.classList.contains('is-detached')) return;
+      if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+      event.preventDefault();
+      const width = pendingResizeWidth ?? window.innerWidth;
+      setResizeWidth(width + (event.key === 'ArrowLeft' ? 16 : -16));
+    },
+    { signal: domListeners.signal },
+  );
+  document.getElementById('request-search')?.addEventListener(
+    'input',
+    () => {
+      render(currentCard, currentRuntime, currentMode);
+    },
+    { signal: domListeners.signal },
+  );
+  document.querySelectorAll<HTMLButtonElement>('.mode[data-mode]').forEach((button) => {
+    button.addEventListener(
+      'click',
+      () => {
+        const mode = button.dataset.mode;
+        if (isMode(mode)) {
+          ipcRenderer.send(BROWSER_PANEL_CHANNELS.setMode, mode);
+        }
+      },
+      { signal: domListeners.signal },
+    );
+  });
+
+  const codeModeButton = element<HTMLButtonElement>('code-mode');
+  const setCodeView = (active: boolean): void => {
+    codeMode = active;
+    codeModeButton.setAttribute('aria-checked', String(active));
+    document.body.classList.toggle('code-mode', active);
+    if (active) {
+      setCodeError(null);
+      void reloadCodeTree(false);
+    } else {
+      codeLoadSequence += 1;
+      element('code-editor').hidden = true;
+      void runCodeCommand({ action: 'clear-highlight' }, false);
+    }
+  };
+  codeModeButton.addEventListener('click', () => setCodeView(!codeMode), {
+    signal: domListeners.signal,
+  });
+  element('code-refresh').addEventListener('click', () => void reloadCodeTree(), {
+    signal: domListeners.signal,
+  });
+  element('code-search').addEventListener('input', renderCodeTree, { signal: domListeners.signal });
+  element('code-computed-search').addEventListener('input', renderCodeComputed, {
+    signal: domListeners.signal,
+  });
+  document.querySelectorAll<HTMLButtonElement>('[data-code-tab]').forEach((button) => {
+    button.addEventListener('click', () => showCodeTab(button.dataset.codeTab ?? 'styles'), {
+      signal: domListeners.signal,
     });
   });
-  ipcRenderer.on(BROWSER_PANEL_CHANNELS.data, (_event, state: InspectionPanelState) => {
+  document
+    .querySelectorAll<HTMLButtonElement>('#code-actions button[data-code-action]')
+    .forEach((button) => {
+      button.addEventListener(
+        'click',
+        () => {
+          const nodeId = codeSelectedId;
+          const node = codeCurrentNode;
+          if (nodeId === null || node === null) return;
+          const action = button.dataset.codeAction;
+          if (action === 'edit-attribute') {
+            const attribute = node.attributes[0];
+            openCodeEditor(
+              'attribute',
+              'Editar atributo (nombre="valor")',
+              attribute === undefined ? 'nombre="valor"' : `${attribute.name}="${attribute.value}"`,
+            );
+          } else if (action === 'edit-text') {
+            openCodeEditor('text', 'Editar texto', node.value ?? '');
+          } else if (action === 'edit-html') {
+            openCodeEditor('html', 'Editar HTML externo', codeCurrentDetail?.outerHTML ?? '');
+          } else if (
+            action === 'highlight' ||
+            action === 'scroll' ||
+            action === 'duplicate' ||
+            action === 'toggle-hidden' ||
+            action === 'remove'
+          ) {
+            void runCodeCommand({ action, nodeId });
+          } else if (action === 'move') {
+            const parentId = Number(element<HTMLInputElement>('code-parent-id').value);
+            const rawBefore = element<HTMLInputElement>('code-before-id').value;
+            const beforeId = rawBefore === '' ? null : Number(rawBefore);
+            if (!Number.isInteger(parentId) || parentId <= 0) {
+              setCodeError('Indica un ID válido para el nodo padre.');
+              return;
+            }
+            void runCodeCommand({ action, nodeId, parentId, beforeId });
+          }
+        },
+        { signal: domListeners.signal },
+      );
+    });
+  element('code-editor-cancel').addEventListener(
+    'click',
+    () => {
+      element('code-editor').hidden = true;
+    },
+    { signal: domListeners.signal },
+  );
+  element('code-editor-save').addEventListener(
+    'click',
+    () => {
+      const editor = element('code-editor');
+      const nodeId = codeSelectedId;
+      const value = element<HTMLTextAreaElement>('code-editor-input').value;
+      if (nodeId === null) return;
+      const action = editor.dataset.action;
+      if (action === 'attribute') {
+        const match = /^([^\s=]+)\s*=\s*([\s\S]*)$/.exec(value.trim());
+        if (match === null) {
+          setCodeError('Escribe el atributo como nombre="valor".');
+          return;
+        }
+        const attributeValue = (match[2] ?? '').replace(/^(["'])([\s\S]*)\1$/, '$2');
+        void runCodeCommand({
+          action: 'edit-attribute',
+          nodeId,
+          name: match[1] ?? '',
+          value: attributeValue,
+        });
+      } else if (action === 'style') {
+        const rawRange = editor.dataset.range;
+        const styleSheetId = editor.dataset.styleSheetId;
+        if (rawRange === undefined || styleSheetId === undefined) return;
+        void runCodeCommand({
+          action: 'set-style-property',
+          nodeId,
+          name: editor.dataset.name ?? '',
+          value,
+          styleSheetId,
+          range: JSON.parse(rawRange) as InspectionCodeCommand['range'],
+        });
+      } else if (action === 'text') {
+        void runCodeCommand({ action: 'edit-text', nodeId, value });
+      } else if (action === 'html') {
+        void runCodeCommand({ action: 'edit-html', nodeId, html: value });
+      }
+      editor.hidden = true;
+    },
+    { signal: domListeners.signal },
+  );
+  element<HTMLSelectElement>('code-state').addEventListener(
+    'change',
+    (event) => {
+      const value = (event.target as HTMLSelectElement).value as InspectionCodePseudoState | '';
+      if (codeSelectedId === null) return;
+      void runCodeCommand(
+        { action: 'force-state', nodeId: codeSelectedId, state: value === '' ? null : value },
+        false,
+      );
+    },
+    { signal: domListeners.signal },
+  );
+  element('code-copy-path').addEventListener(
+    'click',
+    () => {
+      const path = codeCurrentDetail?.jsPath;
+      if (path === null || path === undefined) return;
+      void navigator.clipboard.writeText(path).catch(() => undefined);
+    },
+    { signal: domListeners.signal },
+  );
+
+  const onData = (_event: IpcRendererEvent, state: InspectionPanelState): void => {
     renderRuntime(state.runtime);
     renderModes(state.mode);
     render(state.card, state.runtime, state.mode);
-  });
-  window.addEventListener('keydown', (event) => {
+  };
+  const onPreferences = (_event: IpcRendererEvent, preferences: ShellPreferences): void => {
+    shellPreferences.applyPreferences(preferences);
+  };
+  const onShellState = (_event: IpcRendererEvent, state: ShellState): void => {
+    shellPreferences.applyShellState(state);
+  };
+  const onShift = (_event: IpcRendererEvent, held: unknown): void => {
+    shellPreferences.setShiftHeld(held === true);
+  };
+  const onPanelCloseBlocked = (_event: IpcRendererEvent, paths: unknown): void => {
+    if (!Array.isArray(paths)) return;
+    const valid = paths.filter((path): path is string => typeof path === 'string');
+    showPanelCloseGuard(valid);
+  };
+  const onPanelCodeAction = (_event: IpcRendererEvent, action: unknown): void => {
+    if (action !== 'save' && action !== 'discard') return;
+    showPanelCloseGuard(
+      [...codeBuffers.values()].filter((buffer) => buffer.dirty).map((buffer) => buffer.path),
+    );
+    void runPanelCloseAction(action, 'main');
+  };
+  const onKeyDown = (event: KeyboardEvent): void => {
+    if (!element('panel-close-guard').hidden) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        element<HTMLButtonElement>('panel-close-cancel').click();
+      } else if ((event.ctrlKey || event.metaKey) && (event.key === 's' || event.key === 'S')) {
+        event.preventDefault();
+        element<HTMLButtonElement>('panel-close-save').click();
+      }
+      return;
+    }
+    if (event.key === 'Shift') shellPreferences.setShiftHeld(true);
+    if (
+      codeMode &&
+      !element('code-editor').hidden &&
+      (event.ctrlKey || event.metaKey) &&
+      (event.key === 's' || event.key === 'S')
+    ) {
+      event.preventDefault();
+      element<HTMLButtonElement>('code-editor-save').click();
+      return;
+    }
     if (!(event.ctrlKey || event.metaKey)) return;
     if (event.key !== 's' && event.key !== 'S') return;
     event.preventDefault();
     savePanelCodeFromKeyboard();
-  });
+  };
+  const onKeyUp = (event: KeyboardEvent): void => {
+    if (event.key === 'Shift') shellPreferences.setShiftHeld(false);
+  };
+  const onBlur = (): void => {
+    finishResize();
+    shellPreferences.setShiftHeld(false);
+  };
+
+  ipcRenderer.on(BROWSER_PANEL_CHANNELS.data, onData);
+  ipcRenderer.on(BROWSER_PANEL_CHANNELS.preferences, onPreferences);
+  ipcRenderer.on(SHELL_CHANNELS.state, onShellState);
+  ipcRenderer.on(BROWSER_PANEL_CHANNELS.shift, onShift);
+  ipcRenderer.on(BROWSER_PANEL_CHANNELS.mapCloseBlocked, onPanelCloseBlocked);
+  ipcRenderer.on(BROWSER_PANEL_CHANNELS.codeAction, onPanelCodeAction);
+  window.addEventListener('keydown', onKeyDown, { signal: domListeners.signal });
+  window.addEventListener('keyup', onKeyUp, { signal: domListeners.signal });
+  window.addEventListener('blur', onBlur, { signal: domListeners.signal });
+  shellPreferences.syncProvenanceActive();
+  syncPanelDirtyPaths();
+
+  window.addEventListener(
+    'unload',
+    () => {
+      domListeners.abort();
+      ipcRenderer.removeListener(BROWSER_PANEL_CHANNELS.data, onData);
+      ipcRenderer.removeListener(BROWSER_PANEL_CHANNELS.preferences, onPreferences);
+      ipcRenderer.removeListener(SHELL_CHANNELS.state, onShellState);
+      ipcRenderer.removeListener(BROWSER_PANEL_CHANNELS.shift, onShift);
+      ipcRenderer.removeListener(BROWSER_PANEL_CHANNELS.mapCloseBlocked, onPanelCloseBlocked);
+      ipcRenderer.removeListener(BROWSER_PANEL_CHANNELS.codeAction, onPanelCodeAction);
+    },
+    { once: true },
+  );
   ipcRenderer.send(BROWSER_PANEL_CHANNELS.ready);
 });

@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { formatClock } from '@bdt/protocol';
 import type {
   SecurityCategory,
   SecurityFinding,
@@ -7,6 +8,7 @@ import type {
 } from '@bdt/protocol';
 import { useBrowser } from '../state/browser-store';
 import { CodeLink } from './CodeLink';
+import { FilterTabs } from './FilterTabs';
 
 type SeverityFilter = 'all' | SecuritySeverity;
 type CategoryFilter = 'all' | SecurityCategory;
@@ -41,14 +43,6 @@ const SOURCE_LABEL: Record<SecuritySource, string> = {
   request: 'PETICIÓN',
 };
 
-function formatTime(at: number): string {
-  const date = new Date(at);
-  const hours = String(date.getHours()).padStart(2, '0');
-  const minutes = String(date.getMinutes()).padStart(2, '0');
-  const seconds = String(date.getSeconds()).padStart(2, '0');
-  return `${hours}:${minutes}:${seconds}`;
-}
-
 function locationText(finding: SecurityFinding): string {
   const target = finding.file ?? finding.url;
   if (target === null) return '';
@@ -80,6 +74,7 @@ export function SecurityPanel() {
   const { state, scanSecurity } = useBrowser();
   const report = state.security;
   const connected = state.state?.connected ?? false;
+  const inspectionEnabled = state.state?.inspectionEnabled ?? false;
   const [severity, setSeverity] = useState<SeverityFilter>('all');
   const [category, setCategory] = useState<CategoryFilter>('all');
   const [search, setSearch] = useState('');
@@ -127,7 +122,7 @@ export function SecurityPanel() {
   const meta =
     report.scannedAt === null
       ? ''
-      : `Analizado a las ${formatTime(report.scannedAt)} · ${String(findings.length)} ${
+      : `Analizado a las ${formatClock(report.scannedAt, 'seconds')} · ${String(findings.length)} ${
           findings.length === 1 ? 'hallazgo' : 'hallazgos'
         } · ${String(report.scripts)} JS · ${String(report.styleSheets)} CSS · ${String(
           report.requests,
@@ -136,42 +131,28 @@ export function SecurityPanel() {
   return (
     <div className="security-panel" data-testid="security-panel">
       <div className="security-bar">
-        <div
+        <FilterTabs
+          ariaLabel="Filtrar hallazgos por gravedad"
           className="activity-filters"
-          role="tablist"
-          aria-label="Filtrar hallazgos por gravedad"
-        >
-          {SEVERITY_FILTERS.map((option) => (
-            <button
-              key={option.id}
-              type="button"
-              role="tab"
-              aria-selected={severity === option.id}
-              className={`activity-filter${severity === option.id ? ' is-active' : ''}`}
-              onClick={() => setSeverity(option.id)}
-              data-testid={`security-severity-${option.id}`}
-            >
-              {option.label}
-              <span className="activity-count">{severityCounts[option.id]}</span>
-            </button>
-          ))}
-        </div>
-        <div className="activity-filters" role="tablist" aria-label="Filtrar hallazgos por tipo">
-          {CATEGORY_FILTERS.map((option) => (
-            <button
-              key={option.id}
-              type="button"
-              role="tab"
-              aria-selected={category === option.id}
-              className={`activity-filter${category === option.id ? ' is-active' : ''}`}
-              onClick={() => setCategory(option.id)}
-              data-testid={`security-category-${option.id}`}
-            >
-              {option.label}
-              <span className="activity-count">{categoryCounts[option.id]}</span>
-            </button>
-          ))}
-        </div>
+          tabClassName="activity-filter"
+          countClassName="activity-count"
+          testIdPrefix="security-severity-"
+          options={SEVERITY_FILTERS}
+          value={severity}
+          counts={severityCounts}
+          onChange={setSeverity}
+        />
+        <FilterTabs
+          ariaLabel="Filtrar hallazgos por tipo"
+          className="activity-filters"
+          tabClassName="activity-filter"
+          countClassName="activity-count"
+          testIdPrefix="security-category-"
+          options={CATEGORY_FILTERS}
+          value={category}
+          counts={categoryCounts}
+          onChange={setCategory}
+        />
         <input
           className="security-search"
           type="search"
@@ -186,10 +167,16 @@ export function SecurityPanel() {
           onClick={() => {
             void scanSecurity();
           }}
-          disabled={!connected || scanning}
+          disabled={!connected || !inspectionEnabled || scanning}
           data-testid="security-rescan"
         >
-          {scanning ? 'Analizando…' : 'Reanalizar'}
+          {!connected
+            ? 'Reanalizar'
+            : !inspectionEnabled
+              ? 'Activa inspección'
+              : scanning
+                ? 'Analizando…'
+                : 'Reanalizar'}
         </button>
       </div>
 
@@ -209,8 +196,11 @@ export function SecurityPanel() {
       <div className="console-list security-list">
         {!connected ? (
           <p className="empty-text">
-            Conecta el frontend y el backend en la pestaña Aplicación para analizar el HTML, CSS y
-            JavaScript que recibe el navegador.
+            Conecta una aplicación para analizar el HTML, CSS y JavaScript que recibe el navegador.
+          </p>
+        ) : !inspectionEnabled ? (
+          <p className="empty-text">
+            Activa la inspección en el navegador y pulsa «Reanalizar».
           </p>
         ) : report.status === 'error' && findings.length === 0 ? (
           <p className="empty-text">
@@ -221,8 +211,7 @@ export function SecurityPanel() {
           <p className="empty-text">Analizando HTML, CSS y JavaScript de la página…</p>
         ) : report.status === 'idle' && report.scannedAt === null ? (
           <p className="empty-text">
-            El análisis de seguridad se ejecuta al pulsar Reanalizar, para no cargar trabajo sobre
-            la página mientras navegas.
+            Pulsa «Reanalizar» para revisar el código que recibió el navegador.
           </p>
         ) : findings.length === 0 ? (
           <p className="empty-text">

@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import type { editor as MonacoEditor } from 'monaco-editor';
-import { monaco } from '../monaco';
+import { languageForPath, monaco, setMonacoTheme } from '../monaco';
+import { useShell } from '../state/shell-store';
 
 export interface MonacoReveal {
   line: number;
@@ -11,13 +12,18 @@ export interface MonacoReveal {
 interface MonacoPaneProps {
   value: string;
   dirty: boolean;
-  language: string;
+  path: string;
   reveal: MonacoReveal | null;
   onChange(value: string): void;
   onSave(): void;
 }
 
-export function MonacoPane({ value, dirty, language, reveal, onChange, onSave }: MonacoPaneProps) {
+export function MonacoPane({ value, dirty, path, reveal, onChange, onSave }: MonacoPaneProps) {
+  const language = languageForPath(path);
+  const theme = useShell().state.preferences.theme;
+  useEffect(() => {
+    setMonacoTheme(theme);
+  }, [theme]);
   const hostRef = useRef<HTMLDivElement | null>(null);
   const editorRef = useRef<MonacoEditor.IStandaloneCodeEditor | null>(null);
   const decorationsRef = useRef<MonacoEditor.IEditorDecorationsCollection | null>(null);
@@ -33,7 +39,7 @@ export function MonacoPane({ value, dirty, language, reveal, onChange, onSave }:
     const editor = monaco.editor.create(host, {
       value: liveRef.current.value,
       language,
-      theme: 'bdt-dark',
+      theme: document.documentElement.dataset.theme === 'light' ? 'bdt-light' : 'bdt-dark',
       automaticLayout: true,
       minimap: { enabled: false },
       fontSize: 13,
@@ -41,7 +47,7 @@ export function MonacoPane({ value, dirty, language, reveal, onChange, onSave }:
       fontFamily: "'Cascadia Mono', Consolas, 'Courier New', monospace",
       fontLigatures: false,
       scrollBeyondLastLine: false,
-      renderLineHighlight: 'none',
+      renderLineHighlight: 'all',
       padding: { top: 10, bottom: 10 },
       wordWrap: 'off',
       contextmenu: false,

@@ -1,13 +1,17 @@
 import { memo, useCallback, useMemo, useState } from 'react';
 import {
+  formatClock,
   normalizeSearchText,
   requestStatusView,
+  sortSequenceSteps,
   type CapturedBody,
   type CapturedRequest,
   type RequestOrigin,
+  type SequenceStep,
 } from '@bdt/protocol';
 import { useBrowser } from '../state/browser-store';
 import { CodeLink } from './CodeLink';
+import { FilterTabs } from './FilterTabs';
 
 type Filter = 'all' | RequestOrigin;
 
@@ -28,21 +32,6 @@ function formatDuration(durationMs: number | null): string {
   if (durationMs === null) return '—';
   if (durationMs < 1000) return `${durationMs} ms`;
   return `${(durationMs / 1000).toFixed(2)} s`;
-}
-
-function formatTime(at: number): string {
-  const date = new Date(at);
-  const pad = (value: number): string => String(value).padStart(2, '0');
-  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
-}
-
-type SequenceTone = 'normal' | 'ok' | 'error';
-
-interface SequenceStep {
-  at: number | null;
-  tag: string;
-  text: string;
-  tone: SequenceTone;
 }
 
 function requestSteps(request: CapturedRequest): SequenceStep[] {
@@ -84,12 +73,7 @@ function requestSteps(request: CapturedRequest): SequenceStep[] {
     });
   }
 
-  steps.sort((left, right) => {
-    if (left.at === null) return right.at === null ? 0 : 1;
-    if (right.at === null) return -1;
-    return left.at - right.at;
-  });
-  return steps;
+  return sortSequenceSteps(steps);
 }
 
 function RequestSequence({ request }: { request: CapturedRequest }) {
@@ -103,7 +87,7 @@ function RequestSequence({ request }: { request: CapturedRequest }) {
             key={`${step.tag}:${String(step.at)}:${String(index)}`}
             className={step.tone === 'normal' ? 'seq-row' : `seq-row is-${step.tone}`}
           >
-            <span className="seq-time mono">{step.at === null ? '—' : formatTime(step.at)}</span>
+            <span className="seq-time mono">{step.at === null ? '—' : formatClock(step.at, 'seconds')}</span>
             <span className="seq-tag">{step.tag}</span>
             <span className="seq-text">{step.text}</span>
           </div>
@@ -175,7 +159,7 @@ function JsonBody({ label, body }: { label: string; body: CapturedBody | null })
   );
 }
 
-function RequestDetail({ request }: { request: CapturedRequest }) {
+export function RequestDetail({ request }: { request: CapturedRequest }) {
   const headers = Object.entries(request.headers);
   const frames = request.initiator?.frames ?? [];
   const status = requestStatus(request);
@@ -186,7 +170,7 @@ function RequestDetail({ request }: { request: CapturedRequest }) {
         <span className="detail-label">Petición</span>
         <span className="detail-value mono">{request.url}</span>
         <span className="detail-meta">
-          {formatTime(request.wallStartedAt)} · {request.method} · {request.resourceType} ·{' '}
+          {formatClock(request.wallStartedAt, 'seconds')} · {request.method} · {request.resourceType} ·{' '}
           {ORIGIN_LABEL[request.origin]} · {formatDuration(request.durationMs)}
           {request.mimeType !== null ? ` · ${request.mimeType}` : ''}
         </span>
@@ -272,11 +256,11 @@ const RequestRow = memo(function RequestRow({ request, isOpen, onToggle }: Reque
         title={request.url}
         data-testid={`request-row-${request.id}`}
       >
+        <span className="request-time" role="cell">
+          {formatClock(request.wallStartedAt, 'seconds')}
+        </span>
         <span className={`method method-${request.method.toLowerCase()}`} role="cell">
           {request.method}
-        </span>
-        <span className="request-time" role="cell">
-          {formatTime(request.wallStartedAt)}
         </span>
         <span className="request-path" role="cell">
           <span className="request-path-value">{request.path}</span>
@@ -341,53 +325,45 @@ export function Timeline() {
   return (
     <div className="timeline" data-testid="timeline">
       <div className="timeline-bar">
-        <div className="timeline-filters" role="tablist" aria-label="Filtrar peticiones">
-          {FILTERS.map((option) => (
-            <button
-              key={option.id}
-              type="button"
-              role="tab"
-              aria-selected={filter === option.id}
-              className={`timeline-filter${filter === option.id ? ' is-active' : ''}`}
-              onClick={() => setFilter(option.id)}
-              data-testid={`filter-${option.id}`}
-            >
-              {option.label}
-              <span className="filter-count">{counts[option.id]}</span>
-            </button>
-          ))}
-        </div>
+        <FilterTabs
+          ariaLabel="Filtrar peticiones"
+          className="timeline-filters"
+          tabClassName="timeline-filter"
+          countClassName="filter-count"
+          testIdPrefix="filter-"
+          options={FILTERS}
+          value={filter}
+          counts={counts}
+          onChange={setFilter}
+        />
         <input
           type="search"
           className="timeline-search"
           placeholder="Buscar por estado, método o ruta…"
           value={query}
           onChange={(event) => setQuery(event.target.value)}
-          aria-label="Buscar peticiones por estado"
+          aria-label="Buscar peticiones por estado, método o ruta"
           data-testid="timeline-search"
         />
-        <span className="timeline-meta">
-          {connected ? 'N0 · observación de red' : 'N0 · sin sesión'}
-        </span>
+
       </div>
 
       <div className="timeline-list">
         {!connected ? (
           <p className="empty-text">
-            Conecta el frontend y el backend en la pestaña Aplicación para ver las peticiones que
-            hace la página.
+            Conecta una aplicación para ver el tráfico HTTP.
           </p>
         ) : visible.length === 0 ? (
           <p className="empty-text">
             {requests.length === 0
-              ? 'Aún no hay peticiones. Interactúa con la página embebida.'
+              ? 'Aún no hay peticiones. Interactúa con la página o recárgala.'
               : 'No hay peticiones con este filtro.'}
           </p>
         ) : (
           <div className="request-table" role="table" aria-label="Peticiones observadas">
             <div className="request-head" role="row">
-              <span role="columnheader">Método</span>
               <span role="columnheader">Hora</span>
+              <span role="columnheader">Método</span>
               <span role="columnheader">Ruta</span>
               <span role="columnheader">Origen</span>
               <span role="columnheader">Estado</span>

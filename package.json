@@ -1,9 +1,9 @@
 {
   "name": "backend-devtools-desktop",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "private": true,
   "type": "module",
-  "description": "IDE de escritorio para inspeccionar la cadena frontend-backend de proyectos locales.",
+  "description": "Fullstack DevTools permite depurar aplicaciones locales desde el DOM hasta las rutas del backend y las consultas SQL.",
   "license": "MIT",
   "repository": {
     "type": "git",
